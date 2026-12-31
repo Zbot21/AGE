@@ -134,7 +134,7 @@ cartridge that uses all of it.
 | `messages.channel(id, name, visibility_mode, history_policy, ...)` | creates a channel: who reads it, whether newcomers read what came before, caps, lock, `hot_window` |
 | `messages.join(world, entity_id, channel_id, can_read, can_write, hidden_member)` | makes an entity a member from now on; `hidden_member` is a wiretap only the DM sees |
 | `messages.phase(...)`, `messages.begin_phase(world, ...)` | creates the phase entity; moves to the next phase and resets speakers, passes and counts |
-| `messages.register_verbs(registry, roles, forging, forge_roles, delays)` | adds `post_message` and `pass`, their resolver and the delivery hook to a dict of `cartridge(...)` arguments |
+| `messages.register_verbs(registry, roles, forging, forge_roles, delays, referee_roles)` | adds `post_message` and `pass`, their resolver and the delivery hook to a dict of `cartridge(...)` arguments |
 | `messages.phase_gate(world, pending, controls, step_kind, time_delta, referees)` | the gate decision for `talking_stick`, `open_floor` and simultaneous phases |
 | `messages.project_channels(actor_id, role, world, window_mode, k, max_bytes)` | one entity per channel the actor may use, with a window of its messages |
 | `messages.compact_channels` | `on_step_end` hook that drops delivered messages beyond each channel's `hot_window` |

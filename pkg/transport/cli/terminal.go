@@ -64,6 +64,9 @@ func (t *Terminal) turn(e *engine.Engine, s Seat) error {
 			return err
 		}
 		t.shown[s.ActorID] = view.Step
+		if view.Status == abi.GateEnded { // by what this actor just did: Finish shows it
+			return nil
+		}
 		t.printf("\n=== %s (%s) | step %d, time %d ===\n", s.ActorID, s.Role, view.Step, view.Time)
 		if err := t.news(e, s); err != nil {
 			return err
@@ -86,11 +89,24 @@ func (t *Terminal) choose(e *engine.Engine, s Seat, view abi.StateSnapshot) (aga
 	if err != nil {
 		return false, err
 	}
+	type option struct {
+		spec    abi.VerbSpec
+		choices map[string][]string
+	}
 	var names []string
-	for i, a := range view.Affordances {
-		v := verbs[slices.IndexFunc(verbs, func(v abi.VerbSpec) bool { return v.Name == a.Verb })]
-		names = append(names, a.Verb)
-		t.printf("  %d) %s  %s\n", i+1, a.Verb, v.Description)
+	var options []option
+	for _, a := range view.Affordances {
+		i := slices.IndexFunc(verbs, func(v abi.VerbSpec) bool { return v.Name == a.Verb })
+		if i < 0 || slices.ContainsFunc(verbs[i].Params, func(p abi.ParamSpec) bool {
+			return p.Required && p.Type == "dynamic_enum" && len(a.DynamicEnums[p.Name]) == 0
+		}) {
+			continue // nothing legal could be submitted
+		}
+		names, options = append(names, a.Verb), append(options, option{verbs[i], a.DynamicEnums})
+		t.printf("  %d) %s  %s\n", len(names), a.Verb, verbs[i].Description)
+	}
+	if len(names) == 0 && s.Role != roleDM {
+		t.printf("  there is nothing you can do now\n")
 	}
 	help := "number or name, empty to decide later, quit"
 	if s.Role == roleDM {
@@ -115,9 +131,9 @@ func (t *Terminal) choose(e *engine.Engine, s Seat, view abi.StateSnapshot) (aga
 		}
 	}
 	args := map[string]abi.Value{}
-	aff := view.Affordances[slices.Index(names, pick)]
-	for _, p := range verbs[slices.IndexFunc(verbs, func(v abi.VerbSpec) bool { return v.Name == pick })].Params {
-		v, given, err := t.param(s.ActorID, p, aff.DynamicEnums[p.Name])
+	picked := options[slices.Index(names, pick)]
+	for _, p := range picked.spec.Params {
+		v, given, err := t.param(s.ActorID, p, picked.choices[p.Name])
 		if err != nil {
 			return false, err
 		}

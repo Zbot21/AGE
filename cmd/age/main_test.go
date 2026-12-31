@@ -80,7 +80,7 @@ func TestRunReplayInspectFork(t *testing.T) {
 		t.Errorf("reading commands changed the save file: %v", err)
 	}
 
-	fork := filepath.Join(t.TempDir(), "f.db")
+	fork := filepath.Join(t.TempDir(), "forks", "f.db")
 	age(t, 0, "", "fork", db, "--step", "4", "--out", fork, "--note", "what if\x1b[2J")
 	info = age(t, 0, "", "inspect", fork)
 	wantText(t, info, "parent_run_id", "fork_step      4", `fork_note      "what if\x1b[2J"`, "step           4 ")
@@ -194,6 +194,7 @@ func TestInteractive(t *testing.T) {
 	if after := age(t, 0, "", "inspect", db); after != before {
 		t.Errorf("looking at a finished run changed it:\n%s\n%s", before, after)
 	}
+	wantText(t, age(t, 1, "", "resume", db, "--actor", "p1:player=bot:genius"), `no bot "genius"`)
 }
 
 func copyCartridge(t *testing.T) string {
@@ -234,6 +235,21 @@ func TestResumeAndUpgrade(t *testing.T) {
 	info := age(t, 0, "", "inspect", db)
 	if strings.Count(info, "from step") != 1 || !strings.Contains(info, "(1 pending actions)") {
 		t.Errorf("the refused upgrade left:\n%s", info)
+	}
+
+	// Neither does a mistake in the seats let half an upgrade through.
+	botless := copyCartridge(t)
+	edit(t, botless, "cartridge.star", `bots = {"greedy": greedy},`, "")
+	for want, args := range map[string][]string{
+		"no actor":        {"--cartridge", monbattle, "--actor", "p9:player=cli"},
+		"has the role":    {"--cartridge", monbattle, "--actor", "p1:dm=cli"},
+		"seated twice":    {"--cartridge", monbattle, "--actor", "p1:player=cli", "--actor", "p1:player=cli"},
+		`no bot "greedy"`: append([]string{"--cartridge", botless}, bots...),
+	} {
+		wantText(t, age(t, 1, "", append([]string{"resume", db}, args...)...), want)
+	}
+	if now := age(t, 0, "", "inspect", db); now != info {
+		t.Errorf("refused upgrades changed\n%s\nto\n%s", info, now)
 	}
 
 	next := copyCartridge(t)
@@ -296,6 +312,12 @@ func TestReplayRefusesOtherVersions(t *testing.T) {
 	}
 	raw.Close()
 	wantText(t, age(t, 1, "", "replay", "--verify", db), "step 3")
+}
+
+func TestReplayOfFirstStepOnly(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "z.db")
+	age(t, 0, "", runArgs("--seed", "1", "--db", db, "--actor", "p1:player=cli", "--actor", "p2:player=cli")...)
+	wantText(t, age(t, 0, "", "replay", "--verify", "--from-checkpoint", db), "verified steps 0 to 0 (1 steps")
 }
 
 // Text written by other players cannot act on the terminal.

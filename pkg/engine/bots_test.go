@@ -187,6 +187,64 @@ func TestForceDefaults(t *testing.T) {
 	}
 }
 
+// Nor may a replay make fewer default actions than were recorded.
+func TestVerifyMissesNoDefaultAction(t *testing.T) {
+	e := start(t, guess(0), trio, Options{})
+	if _, err := e.Control(abi.ControlInput{Kind: "force_advance_step", ActorID: "dm"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	fewer := guess(0)
+	inner := fewer.fallback
+	for name, f := range map[string]func(string, abi.WorldReadOnly) (*abi.ActionRequest, error){
+		"none":   func(string, abi.WorldReadOnly) (*abi.ActionRequest, error) { return nil, nil },
+		"broken": func(string, abi.WorldReadOnly) (*abi.ActionRequest, error) { return nil, errors.New("oops") },
+		"not the last": func(a string, w abi.WorldReadOnly) (*abi.ActionRequest, error) {
+			if a == "p2" {
+				return nil, nil
+			}
+			return inner(a, w)
+		},
+	} {
+		fewer.fallback = f
+		_, err := Verify(e.backend, func([]byte) (Cartridge, error) { return Cartridge{Runtime: fewer}, nil }, VerifyOptions{})
+		var d *Divergence
+		if !errors.As(err, &d) || !strings.Contains(err.Error(), "default action") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Every absent actor answers the gate that was waiting, even when the first
+// default action is enough for the gate to run without naming the others.
+func TestDefaultsAnswerOneGate(t *testing.T) {
+	m := guess(0)
+	inner := m.gate
+	m.gate = func(w abi.WorldReadOnly, p []abi.ActionRequest, c []abi.ControlInput) (abi.GateDecision, error) {
+		if len(p) > 0 {
+			return abi.GateDecision{Status: abi.GateRun, StepKind: "turn", TimeDelta: 1, RunRequestIDs: ids(p)}, nil
+		}
+		return inner(w, p, c)
+	}
+	e := start(t, m, trio, Options{})
+	if _, err := e.Control(abi.ControlInput{Kind: "force_advance_step", ActorID: "dm"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Step(); err != nil {
+		t.Fatal(err)
+	}
+	rows := inputsOf(t, e)
+	if len(rows) != 3 || rows[1].Status != store.StatusCommitted || rows[2].Status != store.StatusCommitted {
+		t.Errorf("logged %+v", rows)
+	}
+	mustVerifyWith(t, e, m)
+}
+
 // Default actions that fail leave the forced step to run without them.
 func TestBrokenDefaultAction(t *testing.T) {
 	m := guess(0)

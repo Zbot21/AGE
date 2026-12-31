@@ -127,7 +127,9 @@ type seatsFlag []cli.Seat
 func (s *seatsFlag) String() string { return "" }
 func (s *seatsFlag) Set(v string) error {
 	seat, err := cli.ParseSeat(v)
-	*s = append(*s, seat)
+	if err == nil {
+		*s = append(*s, seat)
+	}
 	return err
 }
 
@@ -166,7 +168,7 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	for i, s := range seats {
 		actors[i] = abi.ActorRecord{ActorID: s.ActorID, Role: s.Role}
 	}
-	if err := cli.CheckBots(cart.Runtime.Manifest(), seats); err != nil {
+	if err := cli.CheckDrivers(cart.Runtime.Manifest(), seats); err != nil {
 		return err
 	}
 
@@ -184,7 +186,7 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		b = store.NewMem(meta)
 	} else {
 		if *db == "" {
-			*db = cart.Runtime.Manifest().Name + "-" + strconv.FormatUint(*seed, 10) + ".sqlite"
+			*db = filepath.Base(cart.Runtime.Manifest().Name) + "-" + strconv.FormatUint(*seed, 10) + ".sqlite"
 		}
 		if err := os.MkdirAll(filepath.Dir(*db), 0o755); err != nil {
 			return err
@@ -215,6 +217,9 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 // play connects the seats, runs the engine and reports how it stopped.
 func play(e *engine.Engine, seats []cli.Seat, db string, net *network, in io.Reader, out, errOut io.Writer) (err error) {
 	defer func() { err = errors.Join(err, e.Close()) }()
+	if err := cli.CheckSeats(e.Manifest(), e.Actors(), seats); err != nil {
+		return err
+	}
 	if len(seats) > 0 { // nobody connects to a run that has ended
 		v, err := e.Peek(seats[0].ActorID)
 		if err != nil {
@@ -311,23 +316,43 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
+	// seated adds the actors not named by --actor, where they sat before.
+	fresh := map[string]string{} // new tokens by actor
+	seated := func(actors []abi.ActorRecord) []cli.Seat {
+		all := slices.Clone([]cli.Seat(seats))
+		for _, a := range actors {
+			named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
+			s := drivers[a.ActorID]
+			if s.Driver == "" || !a.Active || named {
+				continue
+			}
+			if s.Driver == cli.DriverToken {
+				if fresh[a.ActorID] == "" {
+					fresh[a.ActorID] = rand.Text()
+				}
+				s.Token = fresh[a.ActorID]
+			}
+			s.Role = a.Role
+			all = append(all, s)
+		}
+		return all
+	}
 	actors, err := b.Actors()
 	if err != nil {
 		return err
 	}
-	fresh := []cli.Seat{} // with a new token
-	for _, a := range actors {
-		named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
-		if s := drivers[a.ActorID]; s.Driver != "" && a.Active && !named {
-			s.Role = a.Role
-			if s.Driver == cli.DriverToken {
-				s.Token = rand.Text()
-				fresh = append(fresh, s)
-			}
-			seats = append(seats, s)
+	if upgrade != nil { // the upgrade is written at once, so find mistakes before it
+		m := upgrade.Runtime.Manifest()
+		if m.MigrateHook == "" {
+			err = cli.CheckSeats(m, actors, seated(actors))
+		} else { // on_migrate may still change who plays
+			err = cli.CheckDrivers(m, seated(actors))
+		}
+		if err != nil {
+			return err
 		}
 	}
-	if err := net.check(seats); err != nil {
+	if err := net.check(seated(actors)); err != nil {
 		return err
 	}
 	if err := net.listen(); err != nil {
@@ -338,6 +363,10 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
+	seats = seated(e.Actors())
+	if err := errors.Join(net.check(seats), cli.CheckSeats(e.Manifest(), e.Actors(), seats)); err != nil {
+		return errors.Join(err, e.Close())
+	}
 	if err := net.open(e, seats, errOut); err != nil {
 		return errors.Join(err, e.Close())
 	}
@@ -347,8 +376,10 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	}
 	last := e.Last()
 	fmt.Fprintf(human, "resumed at step %d, time %d\n", last.Step, last.Time)
-	for _, s := range fresh {
-		fmt.Fprintf(human, "new token of %s: %s\n", s.ActorID, s.Token)
+	for _, s := range seats {
+		if s.Token != "" && s.Token == fresh[s.ActorID] {
+			fmt.Fprintf(human, "new token of %s: %s\n", s.ActorID, s.Token)
+		}
 	}
 	return play(e, seats, db, net, in, out, errOut)
 }
@@ -379,8 +410,10 @@ func replayCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 		if err != nil {
 			return err
 		}
-		before := max(last.Step, 1) - 1
-		opts.FromCheckpoint = &before
+		if last.Step > 0 {
+			before := last.Step - 1
+			opts.FromCheckpoint = &before
+		}
 	}
 	rep, err := engine.Verify(b, starlark.Load, opts)
 	if err != nil {
@@ -401,6 +434,9 @@ func forkCmd(args []string, _ io.Reader, out, _ io.Writer) error {
 	}
 	if !given(fs, "step") || *to == "" {
 		return usagef("fork needs --step and --out")
+	}
+	if err := os.MkdirAll(filepath.Dir(*to), 0o755); err != nil {
+		return err
 	}
 	if err := engine.ForkSQLite(db, *step, *to, *note, store.SQLiteOptions{}); err != nil {
 		return err

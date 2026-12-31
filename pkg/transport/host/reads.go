@@ -73,7 +73,7 @@ func (h *Host) logRead(actorID, uri string, query map[string]uint64, result any)
 //
 // The engine knows nothing of channels. These functions read the entities and
 // events that the library documents, and mirror the reading rules of its lens
-// (_can_read, _reads_all and _project_channel in messages.star).
+// (_can_read, _reads_all, _reads_from and _project_channel in messages.star).
 
 const (
 	kindChannel   = "channel"
@@ -181,8 +181,8 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 		readable = all || public || byRole || member["can_read"].Bool
 		whole := all || (ch.Props["history_policy"].String == policyFull && (public || byRole))
 		first = 1
-		if joined, ok := member["joined_at_seq"]; ok && !whole {
-			first = joined.Int64
+		if member["can_read"].Bool && !whole { // a membership that grants no reading sets no limit
+			first = member["joined_at_seq"].Int64
 		}
 		if !readable {
 			return missing

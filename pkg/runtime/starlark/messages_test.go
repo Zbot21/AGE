@@ -500,6 +500,139 @@ func TestHiddenMember(t *testing.T) {
 	r.verify()
 }
 
+// A pass is heard in the rooms its actor is known to be in, and nowhere else.
+func TestPassIsHeardWhereOneIs(t *testing.T) {
+	r := open(t, nil)
+	r.enroll("dan", "den", true)
+	r.begin("open_floor", "ann,bob,cat,dan", "square,den")
+	r.do("committed", "ref", "kill", obj{"who": abi.Str("bob")})
+	heard := func(who string) (out []string) {
+		for _, ev := range r.chronicle(who) {
+			if ev.Type == "passed" {
+				out = append(out, ev.Payload["actor_id"].String)
+			}
+		}
+		return out
+	}
+
+	r.begin("open_floor", "ann,cat,dan", "den")
+	r.do("committed", "cat", "pass", obj{"note": abi.Str("nobody in the den should read this")})
+	wantLines(t, "ann in the den", heard("ann"))
+	wantLines(t, "cat, who passed", heard("cat"), "cat")
+	wantLines(t, "the DM", heard("ref"), "cat")
+	r.do("committed", "dan", "pass", nil) // the wiretap does not give itself away
+	wantLines(t, "ann in the den", heard("ann"))
+	r.do("committed", "ann", "pass", nil)
+	wantLines(t, "bob in the den", heard("bob"), "ann")
+	wantLines(t, "dan on the wire", heard("dan"), "dan", "ann")
+	wantLines(t, "cat outside", heard("cat"), "cat")
+
+	// A channel that is gone stops nobody.
+	r.begin("open_floor", "ann,cat", "square,lounge")
+	r.do("committed", "ref", "close", obj{"channel": abi.Str("lounge")})
+	r.do("committed", "ann", "pass", nil)
+	wantLines(t, "cat in the square", heard("cat"), "cat", "ann")
+	r.verify()
+}
+
+// Posting by role changes neither what one reads nor who is listed.
+func TestRoleReaders(t *testing.T) {
+	r := open(t, obj{"hot_window": abi.Int(4), "limits": abi.Map(obj{"lounge": abi.Map(obj{"history_policy": abi.Str("join_forward")})})})
+	roster := func(viewer string) (out []string) {
+		for _, n := range r.channel(viewer, "lounge")["members"].List {
+			out = append(out, n.String)
+		}
+		return out
+	}
+	r.do("committed", "ref", "kill", obj{"who": abi.Str("ann")})
+	r.do("committed", "ref", "kill", obj{"who": abi.Str("bob")})
+	wantLines(t, "members before anybody spoke", roster("ann"), "ann", "bob")
+	for i := range 3 {
+		r.say("ann", "lounge", fmt.Sprint(i))
+	}
+	before := r.hot("bob", "lounge")
+	r.say("bob", "lounge", "hi")
+	wantLines(t, "bob after posting", r.hot("bob", "lounge"), append(before, "4 bob: hi")...)
+
+	for i := range 3 {
+		r.say("ann", "lounge", fmt.Sprint(i))
+	}
+	r.do("committed", "ref", "kill", obj{"who": abi.Str("cat")})
+	wantLines(t, "members", roster("ann"), "ann", "bob", "cat")
+	wantLines(t, "a new ghost", r.hot("cat", "lounge"))
+	r.say("cat", "lounge", "me too")
+	ch := r.channel("cat", "lounge")
+	if ch["archived_before_seq"].Int64 != 0 || ch["unread_count"].Int64 != 0 { // what is archived was never cat's
+		t.Errorf("cat can tell what was there before: %+v", ch)
+	}
+	wantLines(t, "a new ghost who posted", r.hot("cat", "lounge"), "8 cat: me too")
+	wantLines(t, "in the chronicle", r.archive("cat", "lounge"), "8 cat: me too")
+	r.verify()
+}
+
+// Reading by role leaves no trace of what was missed while the role was gone, or
+// of when it came, at any window.
+func TestRoleReadersAreNotCounted(t *testing.T) {
+	recast := func(r *room, who, role string) {
+		r.do("committed", "ref", "kill", obj{"who": abi.Str(who), "role": abi.Str(role)})
+	}
+	for _, window := range []int64{1, 1000} {
+		cfg := obj{"hot_window": abi.Int(window), "limits": abi.Map(obj{"lounge": abi.Map(obj{"history_policy": abi.Str("join_forward")})})}
+		quiet := func(r *room, when string) {
+			t.Helper()
+			if ch := r.channel("bob", "lounge"); ch["unread_count"].Int64 != 0 || ch["archived_before_seq"].Int64 != 0 {
+				t.Errorf("window %d, %s: %+v", window, when, ch)
+			}
+		}
+		r := open(t, cfg)
+		recast(r, "ann", "ghost")
+		recast(r, "bob", "ghost")
+		r.say("bob", "lounge", "1")
+		recast(r, "bob", "player")
+		for range 3 {
+			r.say("ann", "lounge", "behind bob's back")
+		}
+		recast(r, "bob", "ghost")
+		quiet(r, "after regaining the role")
+		if b, _ := json.Marshal([]any{r.channel("bob", "lounge"), r.chronicle("bob")}); strings.Contains(string(b), "behind") {
+			t.Errorf("bob reads what he missed: %s", b)
+		}
+		r.verify()
+
+		r = open(t, cfg)
+		recast(r, "ann", "ghost")
+		r.say("ann", "lounge", "1")
+		letter := say("lounge", "2")
+		letter["deliver_delay_time"] = abi.Int(1)
+		r.do("committed", "ann", "post_message", letter)
+		recast(r, "bob", "ghost")
+		r.say("ann", "lounge", "3")
+		r.say("bob", "lounge", "4")
+		r.say("ann", "lounge", "5")
+		r.control("advance")
+		quiet(r, "after a late letter")
+		r.verify()
+	}
+}
+
+// A referee of the cartridge's own making posts out of turn.
+func TestRefereeRole(t *testing.T) {
+	c, err := LoadDir("testdata/parley", obj{"mode": abi.Str("talking_stick")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := store.NewMem(store.Meta{WorldSeed: 1})
+	e, err := engine.New(b, c, append(slices.Clone(folk), abi.ActorRecord{ActorID: "host", Role: "host", EntityID: "char_host"}), engine.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &room{t: t, e: e, b: b}
+	r.say("host", "square", "welcome")
+	r.say("ann", "square", "thanks")
+	wantLines(t, "square", r.hot("bob", "square"), "1 host: welcome", "2 ann: thanks")
+	r.verify()
+}
+
 func TestDelayedDelivery(t *testing.T) {
 	r := open(t, nil)
 	r.enroll("cat", "den", false)
@@ -888,6 +1021,13 @@ cartridge(name="t", version="1", check_gate=_gate, project_view=_view, bots={"b"
 	w := newWorld(t)
 	if a, err := c.Runtime.DefaultAction("p", "player", w); err != nil || a == nil || a.Args["who"].String != "p" {
 		t.Errorf("%+v, %v", a, err)
+	}
+	for range 2 { // a caller may change what it is given
+		if a, err := c.Runtime.DefaultAction("p", "player", w); err != nil || a.Args["who"].String != "p" {
+			t.Errorf("%+v, %v", a, err)
+		} else {
+			a.Args["who"] = abi.Str("changed")
+		}
 	}
 	if a, err := c.Runtime.DefaultAction("p", "dm", w); err != nil || a != nil {
 		t.Errorf("%+v, %v", a, err)

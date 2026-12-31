@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	"github.com/Zbot21/AGE/pkg/store"
@@ -286,6 +287,10 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 				return rep, chk.explain(err)
 			}
 		case row.Kind == store.KindAction || row.Kind == store.KindBotAction:
+			// Recorded default actions are consumed by the control that made them.
+			if row.Kind == store.KindAction && strings.HasPrefix(row.RequestID, reservedPrefix) {
+				return rep, &Divergence{row.Step, fmt.Sprintf("the recorded default action of actor %q was not made again", row.ActorID)}
+			}
 			in := input{row: *row}
 			if err := e.admit(row.Kind, in.request()); err != nil {
 				return rep, chk.explain(err)
@@ -539,7 +544,9 @@ func Fork(src store.Backend, step uint64, dst store.Backend) error {
 // ForkSQLite forks a save file into a new self-contained save file at out,
 // recording where it branched off and an optional note.
 func ForkSQLite(db string, step uint64, out, note string, opts store.SQLiteOptions) (err error) {
-	src, err := store.OpenSQLite(db, opts)
+	from := opts
+	from.ReadOnly = true
+	src, err := store.OpenSQLite(db, from)
 	if err != nil {
 		return err
 	}

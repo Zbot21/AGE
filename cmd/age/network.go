@@ -66,6 +66,7 @@ func (n *network) check(seats []cli.Seat) error {
 	if n.actionTimeout <= 0 {
 		return usagef("--action-timeout must be positive")
 	}
+	n.stdio = ""
 	tokens := map[string]string{}
 	terminal := ""
 	for _, s := range seats {

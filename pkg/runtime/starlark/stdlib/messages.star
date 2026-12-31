@@ -138,9 +138,23 @@ def _readers(world, ch, members, seq):
     out = []
     for a in world.actors():
         meta = members.get(a.entity_id)
-        if a.active and _can_read(ch, a.role, meta) and not _reads_all(ch, a.role) and (meta or {}).get("joined_at_seq", 1) <= seq:
+        if a.active and _can_read(ch, a.role, meta) and not _reads_all(ch, a.role) and _reads_from(meta) <= seq:
             out.append(a.actor_id)
     return out
+
+def _reads_from(meta):
+    """The first seq a membership opens. One that grants no reading sets no limit
+    to what a role or an open channel shows."""
+    return meta["joined_at_seq"] if meta and meta.get("can_read") else 1
+
+def _roster(world, ch, members, truth):
+    """The entities listed as members: on a role channel whoever has the role now
+    or may read by membership. Hidden ones are for ALL_SEEING only."""
+    ids = {id: True for id, m in members.items() if ch.get("visibility_mode") != "role" or m.get("can_read")}
+    for a in world.actors():
+        if a.active and a.entity_id and _has_role(ch, a.role) and a.role not in ALL_SEEING:
+            ids[a.entity_id] = True
+    return [id for id in ids if truth or not members.get(id, {}).get("hidden_member")]
 
 def _scope(ch, readers):
     vis = ["actor:" + id for id in readers] + LEDGER
@@ -150,12 +164,13 @@ def _scope(ch, readers):
 
 # ---- verbs ----
 
-def register_verbs(registry, roles = ["player"], forging = False, forge_roles = [], delays = False, phase_entity_id = PHASE):
+def register_verbs(registry, roles = ["player"], forging = False, forge_roles = [], delays = False, phase_entity_id = PHASE, referee_roles = ALL_SEEING):
     """Adds post_message and pass, with the resolver and the hook they need, to
     a dict of cartridge() arguments, and returns it.
 
     forging adds the parameter claimed_sender_id, for actors whose entity has the
-    tag can_forge or whose role is in forge_roles. delays adds deliver_delay_time."""
+    tag can_forge or whose role is in forge_roles. delays adds deliver_delay_time.
+    referee_roles may use both verbs although no phase waits for them."""
     params = [
         param.dynamic_enum("channel_id", RESOLVER, description = "where to post"),
         param.string("body", description = "the text of the message"),
@@ -170,7 +185,7 @@ def register_verbs(registry, roles = ["player"], forging = False, forge_roles = 
             lambda ctx, world, args: _post_message(ctx, world, args, phase_entity_id, forge_roles),
             roles = roles,
             params = params,
-            can_use = lambda ctx, world: _may_speak(world, ctx, "post_message", phase_entity_id),
+            can_use = lambda ctx, world: _may_speak(world, ctx, "post_message", phase_entity_id, referee_roles),
             description = "Post a message to a channel.",
         ),
         verb(
@@ -178,7 +193,7 @@ def register_verbs(registry, roles = ["player"], forging = False, forge_roles = 
             lambda ctx, world, args: _pass(ctx, world, args, phase_entity_id),
             roles = roles,
             params = [param.string("note", required = False, description = "a brief cue for the others, such as: yields the floor")],
-            can_use = lambda ctx, world: _may_speak(world, ctx, "pass", phase_entity_id),
+            can_use = lambda ctx, world: _may_speak(world, ctx, "pass", phase_entity_id, referee_roles),
             description = "Say nothing more in this phase.",
         ),
     ])
@@ -186,10 +201,10 @@ def register_verbs(registry, roles = ["player"], forging = False, forge_roles = 
     registry.setdefault("hooks", []).append(hook(DELIVER, deliver))
     return registry
 
-def _may_speak(world, ctx, verb, phase_entity_id):
+def _may_speak(world, ctx, verb, phase_entity_id, referee_roles):
     """Stops what was submitted in an earlier phase: the engine checks who may act when a request arrives, not when it runs."""
     now = world.get_entity(phase_entity_id)
-    return not now or ctx.role in ALL_SEEING or (ctx.actor_id in _expected(now) and verb in now.get("allowed_verbs"))
+    return not now or ctx.role in referee_roles or (ctx.actor_id in _expected(now) and verb in now.get("allowed_verbs"))
 
 def writable_channels(ctx, view):
     return [e.id for e in view.entities if e.kind == "channel" and e.get("can_post")]
@@ -249,7 +264,7 @@ def _post_message(ctx, world, args, phase_entity_id, forge_roles):
 
     # Someone who writes by role gets an edge to count on. It grants no reading,
     # so nothing is left of it when the role goes.
-    mine = meta or {"can_read": False, "can_write": True, "hidden_member": False, "joined_at_seq": 1}
+    mine = meta or {"can_read": False, "can_write": True, "hidden_member": False, "joined_at_seq": 1 if ch.get("history_policy") == "full_on_join" else seq}
     out = [
         mut.create(id, "message", m, tags = [ACTIVE if now_readable else IN_TRANSIT]),
         mut.link(id, "POSTED_IN", ch, {"seq": seq}),
@@ -277,17 +292,21 @@ def _pass(ctx, world, args, phase_entity_id):
     note = args.get("note") or ""
     if len(note) > MAX_NOTE_BYTES:
         return reject("the note has %d bytes, %d are allowed" % (len(note), MAX_NOTE_BYTES))
-    me, out, vis = _find_actor(world, ctx.actor_id), [], {}
+    me, out, vis = _find_actor(world, ctx.actor_id), [], {v: True for v in ["actor:" + ctx.actor_id] + LEDGER}
     for id in now.get("active_channel_ids", []):
         ch = world.get_entity(id)
-        members = _members(world, ch)
+        members = _members(world, ch) if ch else {}
+        mine = members.get(me.entity_id)
+        # Only rooms where the actor is known to be hear of it, so not one they listen in on.
+        if not ch or not (_can_write(ch, me.role, mine, now) or (_can_read(ch, me.role, mine) and not (mine or {}).get("hidden_member"))):
+            continue
         for v in _scope(ch, _readers(world, ch, members, ch.get("seq_counter", 0) + 1)):
             vis[v] = True
-        meta = members.get(me.entity_id)
-        if meta and _can_read(ch, me.role, meta) and meta.get("last_seen_seq", 0) < ch.get("seq_counter", 0):
-            out.append(mut.set_rel_meta(me.entity_id, "MEMBER_OF", ch, dict(meta, last_seen_seq = ch.get("seq_counter"))))
-    if not vis:  # no channel says who is listening: tell those who take part
-        vis = {v: True for v in ["actor:" + id for id in now.get("active_actor_ids", [])] + LEDGER}
+        if mine and _can_read(ch, me.role, mine) and mine.get("last_seen_seq", 0) < ch.get("seq_counter", 0):
+            out.append(mut.set_rel_meta(me.entity_id, "MEMBER_OF", ch, dict(mine, last_seen_seq = ch.get("seq_counter"))))
+    if not now.get("active_channel_ids"):  # no channel says who is listening: tell those who take part
+        for id in now.get("active_actor_ids", []):
+            vis["actor:" + id] = True
     passed = now.get("passed_actor_ids", [])
     if me.actor_id not in passed:
         out.append(mut.set_prop(now, "passed_actor_ids", passed + [me.actor_id]))
@@ -337,7 +356,8 @@ def phase_gate(world, pending, controls, phase_entity_id = PHASE, step_kind = No
     An "advance" control moves time by 1; it and force_advance_step also run a
     simultaneous phase with whoever has submitted, as does its deadline. step_kind
     defaults to the phase's name; time_delta to 0 for talk and 1 for simultaneous phases.
-    referees maps actors to verbs they may use although nobody waits for them; the
+    referees maps actors to verbs they may use although nobody waits for them (their
+    roles belong in referee_roles of register_verbs if they post); the
     cartridge runs their requests itself before it asks phase_gate.
 
     A post_message or pass left over from an earlier phase, by someone who may not
@@ -393,7 +413,7 @@ def project_channels(actor_id, role, world, window_mode = "unread_or_last_k", k 
 
 def _project_channel(world, ch, me, role, members, meta, can_read, can_write, names, window_mode, k, max_bytes, overlap):
     truth, whole = role in ALL_SEEING, _reads_all(ch, role)
-    first, seen = 1 if whole else (meta or {}).get("joined_at_seq", 1), (meta or {}).get("last_seen_seq", 0)
+    first, seen = 1 if whole else _reads_from(meta), (meta or {}).get("last_seen_seq", 0)
     hot = sorted([(r.meta["seq"], r.from_id) for r in world.in_edges(ch.id, "POSTED_IN")])
     shown = []
     for seq, id in hot if can_read else []:
@@ -401,7 +421,8 @@ def _project_channel(world, ch, me, role, members, meta, can_read, can_write, na
         if truth or (m.get("delivered") and (whole or (seq >= first and me.actor_id in m.get("readers", [])))):
             shown.append(m)
 
-    counted = whole or meta  # without a membership nothing says what is unread
+    # Only a membership that grants reading says since when, so only it can count.
+    counted = whole or bool(meta and meta.get("can_read"))
     fresh = [i for i, m in enumerate(shown) if m.get("seq") > seen] if counted else []
     start = max(0, len(shown) - k)
     if window_mode == "unread_or_last_k" and fresh and not truth:
@@ -432,7 +453,7 @@ def _project_channel(world, ch, me, role, members, meta, can_read, can_write, na
         "truncated": len(window) < len(shown) - start,
         "unread_count": len(fresh) + old,
         "archived_before_seq": archived,
-        "members": sorted([names.get(id, id) for id, m in members.items() if truth or not m.get("hidden_member")]) if can_read else [],
+        "members": sorted([names.get(id, id) for id in _roster(world, ch, members, truth)]) if can_read else [],
     }
     if truth:
         props["hidden_members"] = sorted([names.get(id, id) for id, m in members.items() if m.get("hidden_member")])
