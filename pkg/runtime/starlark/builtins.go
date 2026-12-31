@@ -132,11 +132,15 @@ func lockable(f builtinFunc) builtinFunc {
 		if i < 0 {
 			return f(t, b, args, kwargs)
 		}
+		rest := slices.Delete(slices.Clone(kwargs), i, i+1)
+		if kwargs[i][1] == starlark.None {
+			return f(t, b, args, rest)
+		}
 		key, ok := starlark.AsString(kwargs[i][1])
 		if !ok || key == "" {
 			return nil, fmt.Errorf("%s: lock_key: want a string that is not empty", b.Name())
 		}
-		v, err := f(t, b, args, slices.Delete(slices.Clone(kwargs), i, i+1))
+		v, err := f(t, b, args, rest)
 		if err != nil {
 			return nil, err
 		}

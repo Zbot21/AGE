@@ -207,10 +207,13 @@ func TestLockKeys(t *testing.T) {
 			t.Errorf("%s: %+v, %v", src, out, err)
 		}
 	}
-	for _, bad := range []string{`""`, "3", "None"} {
+	for _, bad := range []string{`""`, "3"} {
 		if _, err := eval(t, w, fmt.Sprintf(`return mut.delete("e", lock_key = %s)`, bad)); err == nil {
 			t.Errorf("lock_key = %s was accepted", bad)
 		}
+	}
+	if _, err := eval(t, w, `return mut.delete("e", lock_key = None)`); err != nil {
+		t.Error(err)
 	}
 	if _, err := eval(t, w, `return mut.delete("e", lock = "k")`); err == nil {
 		t.Error("an unknown keyword was accepted")

@@ -589,6 +589,12 @@ func TestForeignEventIDRejected(t *testing.T) {
 // ---- hot path isolation ----
 
 func TestHotPathIsolation(t *testing.T) {
+	for _, mode := range []string{abi.ExecSequential, abi.ExecSimultaneous} {
+		t.Run(mode, func(t *testing.T) { hotPathIsolation(t, mode) })
+	}
+}
+
+func hotPathIsolation(t *testing.T, mode string) {
 	db, _ := createDB(t, store.SQLiteOptions{Driver: sqlprobe.Driver})
 	phase := 0
 	sqlIn := map[int]int64{}
@@ -599,7 +605,7 @@ func TestHotPathIsolation(t *testing.T) {
 		phase, last = next, now
 	}
 	m := &mock{gate: awaitAll(3, []string{"go"}, "dm", "p1", "p2"), verbs: []abi.VerbSpec{{Name: "go"}},
-		manifest: abi.CartridgeManifest{InitHook: "init", Hooks: []string{"bell"}, OnStepEnd: []abi.HookSpec{{Name: "end"}}},
+		manifest: abi.CartridgeManifest{ExecMode: mode, InitHook: "init", Hooks: []string{"bell"}, OnStepEnd: []abi.HookSpec{{Name: "end"}}},
 		verb: func(_ string, in abi.ExecInput) (abi.ExecOutput, error) {
 			in.World.EntitiesByKind("pot")
 			return abi.ExecOutput{Mutations: []abi.Mutation{add("pot", "n", 1), create(in.World.(abi.IDAllocator).AllocID("t"), "t", nil, "t"), schedule("", in.Time+1, "bell")},
