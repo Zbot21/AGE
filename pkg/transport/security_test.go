@@ -100,7 +100,8 @@ func TestRoles(t *testing.T) {
 	lie := args{"request_id": "a", "basis_step": 0, "verb": "use_move", "args": tackle(), "actor_id": "p2", "role": "dm", "model_id": "gpt-0", "observed_view_hash": "00"}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	go web.Post("/v1/actions", lie)
+	answer := make(chan reply, 1)
+	go func() { answer <- web.Post("/v1/actions", lie) }()
 	for ctx.Err() == nil && len(r.inputs()) == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -111,6 +112,7 @@ func TestRoles(t *testing.T) {
 		}
 	}
 	r.want(r.mcp("p2").Call("use_move", mine), "committed")
+	r.want(<-answer, "committed")
 	for _, who := range []string{"p1", "p2"} {
 		if row := r.input(who, "a"); row.Role != "player" || row.ModelID != "model-of-"+who {
 			t.Errorf("logged %+v", row)
