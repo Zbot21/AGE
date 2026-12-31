@@ -94,5 +94,10 @@ func (e *Engine) Chronicle(actorID string, sinceSeq uint64, limit int) ([]store.
 	if limit <= 0 {
 		limit = 1000
 	}
-	return e.backend.Chronicle([]string{"public", "role:" + actor.Role, "actor:" + actorID}, sinceSeq, limit)
+	return e.backend.Chronicle(scopesOf(actor), sinceSeq, limit)
+}
+
+// scopesOf lists the visibility scopes an actor can see.
+func scopesOf(a *abi.ActorRecord) []string {
+	return []string{"public", "role:" + a.Role, "actor:" + a.ActorID}
 }

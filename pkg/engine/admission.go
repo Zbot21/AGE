@@ -115,7 +115,7 @@ func checkRequest(r *abi.ActionRequest) error {
 	if r.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrMalformed)
 	}
-	for _, s := range []string{r.RequestID, r.ActorID, r.Role, r.Verb} {
+	for _, s := range []string{r.RequestID, r.ActorID, r.Role, r.Verb, r.Rationale, r.ModelID} {
 		if !utf8.ValidString(s) {
 			return fmt.Errorf("%w: text is not UTF-8", ErrMalformed)
 		}
@@ -181,7 +181,9 @@ func (e *Engine) admit(kind string, req abi.ActionRequest) error {
 		return err // idempotency comes before every other check
 	}
 	row := store.InputRow{RequestID: req.RequestID, BasisStep: req.BasisStep, ActorID: req.ActorID, Role: req.Role,
-		Kind: kind, Verb: req.Verb, Args: req.Args, Status: store.StatusPending}
+		Kind: kind, Verb: req.Verb, Args: req.Args, Status: store.StatusPending,
+		Rationale: req.Rationale, ModelID: req.ModelID}
+	req.Rationale, req.ModelID = "", "" // nothing past the log may see them
 	replaced, rej, err := e.checkAdmission(&req)
 	if err != nil {
 		return err

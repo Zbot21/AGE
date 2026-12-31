@@ -89,7 +89,7 @@ func TestRecordRoundTrip(t *testing.T) {
 		&Entity{ID: "e", Kind: "k", OwnerRole: "o", Tags: []string{"a", "b"}, Props: m},
 		&Relation{FromID: "a", RelType: "r", ToID: "b", Meta: m},
 		&ActorRecord{ActorID: "p", Role: "player", EntityID: "e", Active: true},
-		&ScheduledEvent{EventID: "s", DueTime: math.MaxUint64, ScheduledSeq: 2, HookName: "h", TargetEntityID: "e", CausalEventID: "c", Payload: m},
+		&ScheduledEvent{EventID: "s", DueTime: math.MaxUint64, ScheduledSeq: 2, HookName: "h", TargetEntityID: "e", CausedBy: []string{"c", "a"}, Payload: m},
 		&EngineState{ScheduledSeq: 1, AllocSeq: 2, EventSeq: 3, PromptSteps: map[string]uint64{"p": 4, "q": 5}},
 	}
 	for _, rec := range recs {

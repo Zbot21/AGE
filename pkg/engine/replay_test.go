@@ -112,10 +112,20 @@ func TestReplayVersionFork(t *testing.T) {
 	upgraded := mustVersions(t, db)[1].FromStep
 	for _, n := range []uint64{0, 1, 99, 100, 257, upgraded - 1, upgraded, upgraded + 1, upgraded + 2, last} {
 		out := filepath.Join(t.TempDir(), "fork.sqlite")
-		if err := ForkSQLite(path, n, out, store.SQLiteOptions{}); err != nil {
+		if err := ForkSQLite(path, n, out, "what if", store.SQLiteOptions{}); err != nil {
 			t.Fatalf("fork at %d: %v", n, err)
 		}
 		fork := openDB(t, out, store.SQLiteOptions{})
+		parent, _ := db.Meta()
+		if m, err := fork.Meta(); err != nil || m.ParentRunID != parent.RunID || m.RunID == parent.RunID || m.ForkStep == nil || *m.ForkStep != n || m.ForkNote != "what if" {
+			t.Fatalf("fork lineage %+v %v", m, err)
+		}
+		kept, _ := fork.InputsAfter(0, 1<<20)
+		for i, r := range kept {
+			if r.Rationale != rows[i].Rationale || r.ModelID != rows[i].ModelID {
+				t.Fatalf("fork at %d lost observer metadata of input %d", n, r.ArrivalSeq)
+			}
+		}
 		wantVersions := 1
 		if n > upgraded {
 			wantVersions = 2

@@ -116,6 +116,13 @@ func (r *run) world() *world { return &world{r.ov, r.step, r.time, r.kind, r.e.c
 func (r *run) seed(phase, key string) uint64 { return subSeed(r.e.seed, r.step, phase, key) }
 
 func (e *Engine) runStep(gate abi.GateDecision) error {
+	switch gate.ExecMode {
+	case "", abi.ExecSequential:
+	case abi.ExecSimultaneous:
+		return e.halt("simultaneous steps need Milestone 5", ErrUnsupportedExecMode)
+	default:
+		return e.halt("CheckGate returned an unknown exec_mode", fmt.Errorf("%w: %q", ErrUnsupportedExecMode, gate.ExecMode))
+	}
 	if !utf8.ValidString(gate.StepKind) {
 		return e.halt("CheckGate returned an invalid step_kind", nil)
 	}
@@ -263,7 +270,7 @@ func (r *run) arbitrate(chosen []*input) ([]*input, error) {
 		}
 		r.settle(in, store.StatusDropped, "cancelled", "the action was overridden")
 	}
-	evs, err := r.stampEvents(out.Events, nil, "")
+	evs, err := r.stampEvents(out.Events, nil, nil)
 	if err != nil {
 		return nil, r.e.halt("ArbitrateIntents emitted an invalid event", err)
 	}
@@ -322,7 +329,7 @@ func (r *run) action(in *input) error {
 		crash(err)
 		return nil
 	}
-	evs, err := r.stampEvents(out.Events, w, "")
+	evs, err := r.stampEvents(out.Events, w, nil)
 	if err != nil {
 		crash(err)
 		return nil
@@ -373,7 +380,8 @@ func (r *run) callHook(name, phase, key string, ev *abi.ScheduledEvent) error {
 		c := *ev
 		c.Payload = abi.CloneMap(ev.Payload)
 		in.ScheduledEvent = &c
-		b.id, b.cause = "sched:"+ev.EventID, ev.CausalEventID
+		c.CausedBy = slices.Clone(ev.CausedBy)
+		b.id, b.causes = "sched:"+ev.EventID, ev.CausedBy
 	}
 	out, err := guard(func() (abi.ExecOutput, error) { return r.e.cart.Runtime.CallHook(name, in) })
 	if err == nil && out.Error != "" {
@@ -386,7 +394,7 @@ func (r *run) callHook(name, phase, key string, ev *abi.ScheduledEvent) error {
 	if err := r.stage(&b); err != nil {
 		return r.e.halt(fmt.Sprintf("hook %q returned an invalid mutation", name), err)
 	}
-	evs, err := r.stampEvents(out.Events, w, b.cause)
+	evs, err := r.stampEvents(out.Events, w, b.causes)
 	if err != nil {
 		return r.e.halt(fmt.Sprintf("hook %q emitted an invalid event", name), err)
 	}
@@ -396,14 +404,14 @@ func (r *run) callHook(name, phase, key string, ev *abi.ScheduledEvent) error {
 	return nil
 }
 
-// batch is one atomic group of mutations. cause is the causal_event_id of the
+// batch is one atomic group of mutations. causes is the caused_by list of the
 // scheduled event that triggered it; it carries over to whatever the batch
-// schedules or emits without naming a cause of its own.
+// schedules or emits without naming causes of its own.
 type batch struct {
-	id    string
-	actor string
-	cause string
-	muts  []abi.Mutation
+	id     string
+	actor  string
+	causes []string
+	muts   []abi.Mutation
 }
 
 // stage checks a batch against the manifest and applies it to the overlay.
@@ -418,9 +426,9 @@ func (r *run) stage(b *batch) error {
 			if !r.e.hooks[m.Scheduled.HookName] {
 				return fmt.Errorf("mutation %d: hook %q is not declared by the cartridge", i, m.Scheduled.HookName)
 			}
-			if m.Scheduled.CausalEventID == "" && b.cause != "" {
+			if len(m.Scheduled.CausedBy) == 0 && len(b.causes) > 0 {
 				ev := *m.Scheduled
-				ev.CausalEventID = b.cause
+				ev.CausedBy = b.causes
 				m.Scheduled = &ev
 			}
 		}
@@ -441,7 +449,7 @@ func (r *run) applyBatch(b batch) error {
 func (r *run) record(b batch, evs []abi.Event) {
 	refs := make([]store.EventRef, len(evs))
 	for i, ev := range evs {
-		refs[i] = store.EventRef{EventID: ev.EventID, CausalEventID: ev.CausalEventID}
+		refs[i] = store.EventRef{EventID: ev.EventID, CausedBy: ev.CausedBy}
 		r.emit(ev)
 	}
 	r.audit = append(r.audit, store.AuditRow{Step: r.next, Kind: store.AuditBatch, BatchID: b.id, ActorID: b.actor, Mutations: b.muts, Events: refs})
@@ -455,7 +463,7 @@ func (r *run) emit(ev abi.Event) {
 // stampEvents validates cartridge events and gives each a unique ID: one the
 // batch took from NextEventID, or a fresh one. Events that declare no
 // visibility are shown to the DM only.
-func (r *run) stampEvents(evs []abi.Event, w *execWorld, cause string) ([]abi.Event, error) {
+func (r *run) stampEvents(evs []abi.Event, w *execWorld, causes []string) ([]abi.Event, error) {
 	out := make([]abi.Event, 0, len(evs))
 	for i, ev := range evs {
 		if ev.EventID == "" {
@@ -465,8 +473,18 @@ func (r *run) stampEvents(evs []abi.Event, w *execWorld, cause string) ([]abi.Ev
 		} else {
 			delete(w.issued, ev.EventID)
 		}
-		if ev.Type == "" || !utf8.ValidString(ev.Type) || !utf8.ValidString(ev.CausalEventID) {
-			return nil, fmt.Errorf("event %d: bad type or causal_event_id", i)
+		if ev.Type == "" || !utf8.ValidString(ev.Type) {
+			return nil, fmt.Errorf("event %d: bad type", i)
+		}
+		if ev.Salience < 0 || ev.Salience > 100 {
+			return nil, fmt.Errorf("event %d: salience %d is outside 0..100", i, ev.Salience)
+		}
+		if len(ev.CausedBy) == 0 {
+			ev.CausedBy = causes
+		}
+		ev.CausedBy = slices.Clone(ev.CausedBy)
+		if slices.ContainsFunc(ev.CausedBy, func(id string) bool { return id == "" || !utf8.ValidString(id) }) {
+			return nil, fmt.Errorf("event %d: bad caused_by", i)
 		}
 		if len(ev.Visibility) == 0 {
 			ev.Visibility = []string{"role:dm"}
@@ -483,9 +501,6 @@ func (r *run) stampEvents(evs []abi.Event, w *execWorld, cause string) ([]abi.Ev
 			return nil, fmt.Errorf("event %d: %w", i, err)
 		}
 		ev.Payload = abi.CloneMap(ev.Payload)
-		if ev.CausalEventID == "" {
-			ev.CausalEventID = cause
-		}
 		out = append(out, ev)
 	}
 	return out, nil
@@ -549,6 +564,7 @@ func (r *run) finish() error {
 	c.Audit = append(r.audit, store.AuditRow{Step: r.next, Kind: store.AuditEngine,
 		Detail: string(mustJSON(store.EngineDetail{Engine: eng, PromptVerbs: verbs}))})
 
+	awaitedBefore := e.promptVerbs
 	r.ov.Commit()
 	e.started, e.row, e.promptVerbs, e.pending = true, row, verbs, pending
 	e.dirty, e.versions = append(e.dirty, r.logRows...), append(e.versions, r.versions...)
@@ -579,7 +595,7 @@ func (r *run) finish() error {
 	e.takeLogRows(c)
 	e.buffer = append(e.buffer, c)
 
-	wakes := e.wakes(&gate)
+	wakes := r.wakes(&gate, awaitedBefore, verbs)
 	observed := len(wakes) > 0 || len(e.settled) > 0
 	if e.opts.FlushEvery <= 1 || observed || uint64(len(e.buffer)) >= uint64(e.opts.FlushEvery) {
 		if err := e.flush(); err != nil {
@@ -598,16 +614,29 @@ func (r *run) finish() error {
 	return nil
 }
 
-func (e *Engine) wakes(gate *abi.GateDecision) map[*subscription]Wake {
-	var out map[*subscription]Wake
+// wakes picks the subscribers this committed step concerns; see Subscribe.
+func (r *run) wakes(gate *abi.GateDecision, before, after map[string][]string) map[*subscription]Wake {
+	e := r.e
+	if len(e.subs) == 0 {
+		return nil
+	}
+	out := map[*subscription]Wake{}
+	ov := store.NewOverlay(e.graph)
 	for s := range e.subs {
-		awaited := gate.Status == abi.GateWait &&
-			slices.ContainsFunc(gate.AwaitedActors, func(a abi.AwaitedActor) bool { return a.ActorID == s.actor })
-		if awaited || s.every {
-			if out == nil {
-				out = map[*subscription]Wake{}
+		old, was := before[s.actor]
+		now, awaited := after[s.actor]
+		concerned := was != awaited || !slices.Equal(old, now) ||
+			slices.ContainsFunc(r.settled, func(x settlement) bool { return x.in.row.ActorID == s.actor })
+		if !concerned && s.events {
+			if a, ok := ov.GetActor(s.actor); ok {
+				scopes := scopesOf(a)
+				concerned = slices.ContainsFunc(r.events, func(ev store.EventRow) bool {
+					return slices.ContainsFunc(ev.Event.Visibility, func(v string) bool { return slices.Contains(scopes, v) })
+				})
 			}
-			out[s] = Wake{Step: e.row.Step, Time: e.row.Time, Awaited: awaited}
+		}
+		if concerned {
+			out[s] = Wake{Step: e.row.Step, Time: e.row.Time, Awaited: awaited && gate.Status == abi.GateWait}
 		}
 	}
 	return out

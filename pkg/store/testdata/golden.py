@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Independent implementation of the Section 2.2 canonical encoding and hash.
+"""Independent implementation of the Section 2.2 canonical encoding and hash,
+with the caused_by and salience fields of Tab 2 Section 4.3.
 
 Regenerate the vectors with: python3 golden.py > golden.json
 It shares no code with the Go implementation, so the two check each other.
@@ -35,15 +36,15 @@ def relation(a, t, b, meta):
 def actor(id, role, ent, active):
     return "A:" + id, b"\x12" + s(id) + s(role) + s(ent) + (b"\x01" if active else b"\x00")
 
-def sched(id, due, seq, hook, target, cause, payload):
-    return "S:" + id, b"\x13" + s(id) + u64(due) + u64(seq) + s(hook) + s(target) + s(cause) + val(payload)
+def sched(id, due, seq, hook, target, causes, payload):
+    return "S:" + id, b"\x13" + s(id) + u64(due) + u64(seq) + s(hook) + s(target) + strs(causes) + val(payload)
 
 def engine(ss, als, es, prompts):
     ks = sorted(prompts)
     return "M:engine", b"\x14" + u64(ss) + u64(als) + u64(es) + u32(len(ks)) + b"".join(s(k) + u64(prompts[k]) for k in ks)
 
-def event(id, typ, vis, cause, payload):
-    return b"\x15" + s(id) + s(typ) + strs(vis) + s(cause) + val(payload)
+def event(id, typ, vis, salience, causes, payload):
+    return b"\x15" + s(id) + s(typ) + strs(vis) + struct.pack(">q", salience) + strs(causes) + val(payload)
 
 
 def root(records, time):
@@ -70,12 +71,12 @@ world = [
     relation("mon_2", "rival", "mon_1", {}),
     actor("p1", "player", "mon_1", True),
     actor("p2", "player", "", False),
-    sched("sch_1", 7, 1, "shell_expires", "mon_1", "ev_4", {"turns": 2}),
+    sched("sch_1", 7, 1, "shell_expires", "mon_1", ["ev_4", "ev_2"], {"turns": 2}),
     engine(1, 12, 4, {"p1": 3, "p2": 2}),
 ]
 events = [
-    event("ev_1", "hit", ["public"], "", {"dmg": 4}),
-    event("ev_2", "secret", ["actor:p1", "role:dm"], "ev_1", {}),
+    event("ev_1", "hit", ["public"], 25, [], {"dmg": 4}),
+    event("ev_2", "secret", ["actor:p1", "role:dm"], 100, ["ev_1", "ev_0"], {}),
 ]
 print(json.dumps({
     "records": [{"key": k, "bytes": b.hex()} for k, b in world],

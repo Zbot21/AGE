@@ -13,7 +13,7 @@ type ScheduledEvent struct {
 	ScheduledSeq   uint64           `json:"scheduled_seq"` // Engine-assigned tie-breaker
 	HookName       string           `json:"hook_name"`
 	TargetEntityID string           `json:"target_entity_id,omitempty"`
-	CausalEventID  string           `json:"causal_event_id,omitempty"`
+	CausedBy       []string         `json:"caused_by,omitempty"` // chronicle event IDs, multi-parent
 	Payload        map[string]Value `json:"payload,omitempty"`
 }
 
@@ -61,11 +61,12 @@ type Mutation struct {
 }
 
 type Event struct {
-	EventID       string           `json:"event_id"` // deterministic ID (ctx.next_event_id or engine-assigned)
-	Type          string           `json:"type"`
-	Visibility    []string         `json:"visibility"` // e.g. ["public"], ["role:dm"], ["actor:p1"]
-	CausalEventID string           `json:"causal_event_id,omitempty"`
-	Payload       map[string]Value `json:"payload"` // lens-safe summary only; never raw mutations
+	EventID    string           `json:"event_id"` // deterministic ID (ctx.next_event_id or engine-assigned)
+	Type       string           `json:"type"`
+	Visibility []string         `json:"visibility"`          // e.g. ["public"], ["role:dm"], ["actor:p1"]
+	Salience   int64            `json:"salience,omitempty"`  // 0..100 narrative weight (0=debug, 25=routine, 50=notable, 75=turning point, 100=climax)
+	CausedBy   []string         `json:"caused_by,omitempty"` // multi-parent causal DAG
+	Payload    map[string]Value `json:"payload"`             // lens-safe summary only; never raw mutations
 }
 
 type ControlInput struct {
@@ -82,6 +83,8 @@ type ActionRequest struct {
 	Role      string           `json:"role"`       // ALWAYS set by transport from auth token
 	Verb      string           `json:"verb"`
 	Args      map[string]Value `json:"args"`
+	Rationale string           `json:"rationale,omitempty"` // Private confessional; NEVER hashed or passed to rules
+	ModelID   string           `json:"model_id,omitempty"`  // Server/runner-tagged provenance (e.g. "bot:greedy"); NEVER hashed or passed to rules
 	// Note: No client-supplied Priority field. Ordering/priority comes strictly from ArbitrateIntents.
 }
 
@@ -111,6 +114,13 @@ const (
 	GateEnded GateStatus = "ended" // Simulation/match finished cleanly
 )
 
+// Execution modes of GateDecision.ExecMode. They govern how the chosen requests
+// execute, not whether several actors were awaited together.
+const (
+	ExecSequential   = "sequential"
+	ExecSimultaneous = "simultaneous"
+)
+
 type AwaitedActor struct {
 	ActorID      string   `json:"actor_id"`
 	AllowedVerbs []string `json:"allowed_verbs"` // Enforced strictly by engine
@@ -119,6 +129,7 @@ type AwaitedActor struct {
 type GateDecision struct {
 	Status        GateStatus     `json:"status"`
 	StepKind      string         `json:"step_kind"`                 // e.g. "turn", "replacement", "dm", "scheduled"
+	ExecMode      string         `json:"exec_mode,omitempty"`       // "" or "sequential"; "simultaneous" is reserved for Milestone 5
 	TimeDelta     uint64         `json:"time_delta"`                // Game time added if Status == GateRun (0 for replacement/DM)
 	AwaitedActors []AwaitedActor `json:"awaited_actors"`            // Actors currently permitted/required to submit
 	RunRequestIDs []string       `json:"run_request_ids,omitempty"` // Explicit subset of pending RequestIDs to execute in this step; others stay pending

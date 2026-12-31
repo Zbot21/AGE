@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +20,10 @@ import (
 )
 
 const schema = `
-CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE meta ( -- exactly one row
+	world_seed TEXT NOT NULL, hash_version TEXT NOT NULL, created_at TEXT NOT NULL,
+	run_id TEXT, parent_run_id TEXT, fork_step INTEGER, fork_note TEXT);
+CREATE TABLE request_filter (id INTEGER PRIMARY KEY CHECK (id = 1), through INTEGER NOT NULL, bits BLOB NOT NULL);
 CREATE TABLE cartridge_versions (
 	version_seq INTEGER PRIMARY KEY, from_step INTEGER NOT NULL, cartridge_hash TEXT NOT NULL,
 	engine_version TEXT NOT NULL, starlark_version TEXT NOT NULL, bundle_blob BLOB NOT NULL);
@@ -30,7 +35,8 @@ CREATE TABLE checkpoints (
 CREATE TABLE input_log (
 	arrival_seq INTEGER PRIMARY KEY, step INTEGER NOT NULL, resolved_step INTEGER,
 	request_id TEXT NOT NULL, basis_step INTEGER NOT NULL, actor_id TEXT NOT NULL, role TEXT NOT NULL,
-	kind TEXT NOT NULL, verb TEXT NOT NULL, args_canonical BLOB NOT NULL, status TEXT NOT NULL, result_json TEXT);
+	kind TEXT NOT NULL, verb TEXT NOT NULL, args_canonical BLOB NOT NULL, status TEXT NOT NULL, result_json TEXT,
+	rationale TEXT, model_id TEXT, observed_view_hash BLOB); -- observer metadata: never hashed or replayed
 CREATE UNIQUE INDEX input_log_request ON input_log (actor_id, request_id)
 	WHERE request_id <> '' AND kind IN ('action', 'bot_action');
 CREATE INDEX input_log_pending ON input_log (arrival_seq) WHERE status = 'pending';
@@ -46,7 +52,7 @@ CREATE TABLE actors (
 	actor_id TEXT PRIMARY KEY, role TEXT NOT NULL, entity_id TEXT NOT NULL, active INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE scheduled_events (
 	event_id TEXT PRIMARY KEY, due_time INTEGER NOT NULL, scheduled_seq INTEGER NOT NULL, hook_name TEXT NOT NULL,
-	target_entity_id TEXT NOT NULL, causal_event_id TEXT NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID;
+	target_entity_id TEXT NOT NULL, caused_by_json TEXT NOT NULL, payload BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE engine_state (
 	key TEXT PRIMARY KEY, scheduled_seq INTEGER NOT NULL, alloc_seq INTEGER NOT NULL, event_seq INTEGER NOT NULL,
 	prompt_steps TEXT NOT NULL, prompt_verbs TEXT NOT NULL) WITHOUT ROWID;
@@ -56,7 +62,9 @@ CREATE TABLE engine_audit_log (
 CREATE INDEX engine_audit_log_step ON engine_audit_log (step);
 CREATE TABLE chronicle_events (
 	seq INTEGER PRIMARY KEY, step INTEGER NOT NULL, time INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
-	type TEXT NOT NULL, visibility TEXT NOT NULL, causal_event_id TEXT NOT NULL, payload BLOB NOT NULL);
+	type TEXT NOT NULL, visibility TEXT NOT NULL, salience INTEGER NOT NULL DEFAULT 0,
+	caused_by_json TEXT, payload BLOB NOT NULL);
+CREATE INDEX chronicle_events_salience ON chronicle_events (salience DESC, step ASC);
 CREATE INDEX chronicle_events_step ON chronicle_events (step);
 CREATE TABLE chronicle_scopes (scope TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (scope, seq)) WITHOUT ROWID;
 `
@@ -93,12 +101,21 @@ func CreateSQLite(path string, meta Meta, opts SQLiteOptions) (*SQLite, error) {
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
+	if meta.RunID == "" {
+		var id [16]byte
+		rand.Read(id[:])
+		meta.RunID = hex.EncodeToString(id[:])
+	}
+	var forkStep any
+	if meta.ForkStep != nil {
+		forkStep = int64(*meta.ForkStep)
+	}
 	err = s.inTx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(schema); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`INSERT INTO meta VALUES ('world_seed', ?), ('hash_version', ?), ('created_at', ?)`,
-			strconv.FormatUint(meta.WorldSeed, 10), HashVersion, meta.CreatedAt)
+		_, err := tx.Exec(`INSERT INTO meta VALUES (?, ?, ?, ?, ?, ?, ?)`, strconv.FormatUint(meta.WorldSeed, 10), HashVersion,
+			meta.CreatedAt, meta.RunID, orNull(meta.ParentRunID), forkStep, orNull(meta.ForkNote))
 		return err
 	})
 	if err != nil {
@@ -256,9 +273,13 @@ func (w *writer) commit(c *Commit) {
 	}
 	for i := range c.Events {
 		r := &c.Events[i]
-		w.exec(`INSERT INTO chronicle_events (step, time, event_id, type, visibility, causal_event_id, payload)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), int64(r.Time), r.Event.EventID, r.Event.Type,
-			w.json(r.Event.Visibility), r.Event.CausalEventID, w.encodeMap(r.Event.Payload))
+		var causes any
+		if len(r.Event.CausedBy) > 0 {
+			causes = w.json(r.Event.CausedBy)
+		}
+		w.exec(`INSERT INTO chronicle_events (step, time, event_id, type, visibility, salience, caused_by_json, payload)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), int64(r.Time), r.Event.EventID, r.Event.Type,
+			w.json(r.Event.Visibility), r.Event.Salience, causes, w.encodeMap(r.Event.Payload))
 		for _, scope := range r.Event.Visibility {
 			w.exec(`INSERT INTO chronicle_scopes SELECT ?, seq FROM chronicle_events WHERE event_id = ?`, scope, r.Event.EventID)
 		}
@@ -281,18 +302,21 @@ func (w *writer) commit(c *Commit) {
 }
 
 func (w *writer) input(r *InputRow) {
-	var resolved, result any
+	var resolved, result, viewHash any
+	if r.ObservedViewHash != nil {
+		viewHash = r.ObservedViewHash
+	}
 	if r.Status != StatusPending {
 		resolved = int64(r.ResolvedStep)
 	}
 	if r.Result != nil {
 		result = string(r.Result)
 	}
-	w.exec(`INSERT INTO input_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	w.exec(`INSERT INTO input_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (arrival_seq) DO UPDATE SET
 			resolved_step = excluded.resolved_step, status = excluded.status, result_json = excluded.result_json`,
 		int64(r.ArrivalSeq), int64(r.Step), resolved, r.RequestID, int64(r.BasisStep), r.ActorID, r.Role,
-		r.Kind, r.Verb, w.encodeMap(r.Args), r.Status, result)
+		r.Kind, r.Verb, w.encodeMap(r.Args), r.Status, result, orNull(r.Rationale), orNull(r.ModelID), viewHash)
 }
 
 func (w *writer) change(c Change, promptVerbs map[string][]string) {
@@ -312,8 +336,8 @@ func (w *writer) change(c Change, promptVerbs map[string][]string) {
 	case *abi.ScheduledEvent:
 		w.exec(`INSERT INTO scheduled_events VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (event_id) DO UPDATE SET
 			due_time = excluded.due_time, scheduled_seq = excluded.scheduled_seq, hook_name = excluded.hook_name,
-			target_entity_id = excluded.target_entity_id, causal_event_id = excluded.causal_event_id, payload = excluded.payload`,
-			r.EventID, int64(r.DueTime), int64(r.ScheduledSeq), r.HookName, r.TargetEntityID, r.CausalEventID, w.encodeMap(r.Payload))
+			target_entity_id = excluded.target_entity_id, caused_by_json = excluded.caused_by_json, payload = excluded.payload`,
+			r.EventID, int64(r.DueTime), int64(r.ScheduledSeq), r.HookName, r.TargetEntityID, w.json(r.CausedBy), w.encodeMap(r.Payload))
 	case *abi.EngineState:
 		w.exec(`INSERT INTO engine_state VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET
 			scheduled_seq = excluded.scheduled_seq, alloc_seq = excluded.alloc_seq, event_seq = excluded.event_seq,
@@ -330,6 +354,14 @@ func (w *writer) change(c Change, promptVerbs map[string][]string) {
 			w.exec(`DELETE FROM scheduled_events WHERE event_id = ?`, c.ID)
 		}
 	}
+}
+
+// orNull stores an absent text as NULL.
+func orNull(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func nonNil(b []byte) []byte {
@@ -360,24 +392,21 @@ func query[T any](s *SQLite, scan func(rows *sql.Rows) (T, error), q string, arg
 
 func (s *SQLite) Meta() (Meta, error) {
 	var m Meta
-	kv, err := query(s, func(r *sql.Rows) (kv [2]string, err error) { return kv, r.Scan(&kv[0], &kv[1]) },
-		`SELECT key, CAST(value AS TEXT) FROM meta WHERE key IN ('world_seed', 'hash_version', 'created_at')`)
+	var seed string
+	var run, parent, note sql.NullString
+	var step sql.NullInt64
+	err := s.db.QueryRow(`SELECT world_seed, hash_version, created_at, run_id, parent_run_id, fork_step, fork_note FROM meta`).
+		Scan(&seed, &m.HashVersion, &m.CreatedAt, &run, &parent, &step, &note)
 	if err != nil {
-		return m, err
+		return m, fmt.Errorf("store: reading meta: %w", err)
 	}
-	for _, p := range kv {
-		switch p[0] {
-		case "world_seed":
-			if m.WorldSeed, err = strconv.ParseUint(p[1], 10, 64); err != nil {
-				return m, err
-			}
-		case "hash_version":
-			m.HashVersion = p[1]
-		case "created_at":
-			m.CreatedAt = p[1]
-		}
+	m.RunID, m.ParentRunID, m.ForkNote = run.String, parent.String, note.String
+	if step.Valid {
+		n := uint64(step.Int64)
+		m.ForkStep = &n
 	}
-	return m, nil
+	m.WorldSeed, err = strconv.ParseUint(seed, 10, 64)
+	return m, err
 }
 
 func (s *SQLite) Versions() ([]CartridgeVersion, error) {
@@ -434,11 +463,12 @@ func (s *SQLite) LastStep() (StepRow, error) {
 
 func scanInput(r *sql.Rows) (v InputRow, err error) {
 	var args []byte
-	var result sql.NullString
+	var result, rationale, model sql.NullString
 	if err = r.Scan(asInt(&v.ArrivalSeq), asInt(&v.Step), asInt(&v.ResolvedStep), &v.RequestID, asInt(&v.BasisStep),
-		&v.ActorID, &v.Role, &v.Kind, &v.Verb, &args, &v.Status, &result); err != nil {
+		&v.ActorID, &v.Role, &v.Kind, &v.Verb, &args, &v.Status, &result, &rationale, &model, &v.ObservedViewHash); err != nil {
 		return v, err
 	}
+	v.Rationale, v.ModelID = rationale.String, model.String
 	if result.Valid {
 		v.Result = json.RawMessage(result.String)
 	}
@@ -498,18 +528,24 @@ func (s *SQLite) Audit(from, to uint64) ([]AuditRow, error) {
 
 func scanEvent(r *sql.Rows) (v EventRow, err error) {
 	var vis string
+	var causes sql.NullString
 	var payload []byte
-	if err = r.Scan(asInt(&v.Step), asInt(&v.Time), &v.Event.EventID, &v.Event.Type, &vis, &v.Event.CausalEventID, &payload); err != nil {
+	if err = r.Scan(asInt(&v.Step), asInt(&v.Time), &v.Event.EventID, &v.Event.Type, &vis, &v.Event.Salience, &causes, &payload); err != nil {
 		return v, err
 	}
 	if err = json.Unmarshal([]byte(vis), &v.Event.Visibility); err != nil {
 		return v, err
 	}
+	if causes.Valid {
+		if err = json.Unmarshal([]byte(causes.String), &v.Event.CausedBy); err != nil {
+			return v, err
+		}
+	}
 	v.Event.Payload, err = abi.DecodeMap(payload)
 	return v, err
 }
 
-const eventCols = `step, time, event_id, type, visibility, causal_event_id, payload`
+const eventCols = `step, time, event_id, type, visibility, salience, caused_by_json, payload`
 
 func (s *SQLite) Events(from, to uint64) ([]EventRow, error) {
 	return query(s, scanEvent, `SELECT `+eventCols+` FROM chronicle_events WHERE step BETWEEN ? AND ? ORDER BY seq`,
@@ -528,20 +564,33 @@ func (s *SQLite) Chronicle(scopes []string, since uint64, limit int) ([]ActorEve
 	if err != nil {
 		return nil, err
 	}
+	// Find which of the page's causes are visible with one query of indexed
+	// event_id lookups.
+	var causes []string
+	for i := range rows {
+		causes = append(causes, rows[i].Event.CausedBy...)
+	}
+	visible := map[string]bool{}
+	if len(causes) > 0 {
+		list, err := json.Marshal(causes)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := query(s, func(r *sql.Rows) (id string, err error) { return id, r.Scan(&id) },
+			`SELECT e.event_id FROM json_each(?) j CROSS JOIN chronicle_events e ON e.event_id = j.value
+			WHERE EXISTS (SELECT 1 FROM chronicle_scopes c WHERE c.seq = e.seq AND c.scope IN `+in+`)`,
+			append([]any{string(list)}, args[:len(scopes)]...)...)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			visible[id] = true
+		}
+	}
 	out := make([]ActorEvent, len(rows))
 	for i := range rows {
 		out[i] = actorEvent(since+uint64(i)+1, &rows[i])
-		if cause := out[i].CausalEventID; cause != "" {
-			var n int
-			err := s.db.QueryRow(`SELECT COUNT(*) FROM chronicle_events e JOIN chronicle_scopes c ON c.seq = e.seq
-				WHERE c.scope IN `+in+` AND e.event_id = ?`, append(args[:len(scopes):len(scopes)], cause)...).Scan(&n)
-			if err != nil {
-				return nil, err
-			}
-			if n == 0 {
-				out[i].CausalEventID = ""
-			}
-		}
+		out[i].CausedBy = keepVisible(out[i].CausedBy, visible)
 	}
 	return out, nil
 }
@@ -609,8 +658,12 @@ func (s *SQLite) LoadState() (*State, error) {
 	})
 	load(`SELECT * FROM scheduled_events`, func(r *sql.Rows) (any, error) {
 		e := &abi.ScheduledEvent{}
+		var causes string
 		var payload []byte
-		if err := r.Scan(&e.EventID, asInt(&e.DueTime), asInt(&e.ScheduledSeq), &e.HookName, &e.TargetEntityID, &e.CausalEventID, &payload); err != nil {
+		if err := r.Scan(&e.EventID, asInt(&e.DueTime), asInt(&e.ScheduledSeq), &e.HookName, &e.TargetEntityID, &causes, &payload); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(causes), &e.CausedBy); err != nil {
 			return nil, err
 		}
 		var err error
@@ -683,23 +736,20 @@ func (s *SQLite) saveFilter() error {
 		return nil
 	}
 	return s.inTx(func(tx *sql.Tx) error {
-		_, err := tx.Exec(`INSERT INTO meta SELECT 'request_filter', ? UNION ALL
-			SELECT 'request_filter_through', COALESCE(MAX(arrival_seq), 0) FROM input_log WHERE true
-			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, s.filter.bits)
+		_, err := tx.Exec(`INSERT OR REPLACE INTO request_filter
+			SELECT 1, COALESCE(MAX(arrival_seq), 0), ? FROM input_log`, s.filter.bits)
 		return err
 	})
 }
 
 func (s *SQLite) loadFilter() error {
 	var through uint64
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'request_filter'`).Scan(&s.filter.bits)
-	if err == nil && len(s.filter.bits) == filterBytes {
-		err = s.db.QueryRow(`SELECT value FROM meta WHERE key = 'request_filter_through'`).Scan(asInt(&through))
-	} else if err == nil || errors.Is(err, sql.ErrNoRows) {
-		s.filter.bits, err = nil, nil
-	}
-	if err != nil {
+	err := s.db.QueryRow(`SELECT through, bits FROM request_filter`).Scan(asInt(&through), &s.filter.bits)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if len(s.filter.bits) != filterBytes { // absent, or sized by another version: rebuild it
+		s.filter.bits, through = nil, 0
 	}
 	rows, err := s.db.Query(`SELECT actor_id, request_id FROM input_log
 		WHERE arrival_seq > ? AND request_id <> '' AND kind IN ('action', 'bot_action')`, int64(through))

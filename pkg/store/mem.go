@@ -140,9 +140,7 @@ func (m *Mem) Chronicle(scopes []string, since uint64, limit int) ([]ActorEvent,
 			continue
 		}
 		a := actorEvent(seq, r)
-		if !seen[a.CausalEventID] {
-			a.CausalEventID = ""
-		}
+		a.CausedBy = keepVisible(a.CausedBy, seen)
 		out = append(out, a)
 	}
 	return out, nil
@@ -150,7 +148,18 @@ func (m *Mem) Chronicle(scopes []string, since uint64, limit int) ([]ActorEvent,
 
 func actorEvent(seq uint64, r *EventRow) ActorEvent {
 	return ActorEvent{Seq: seq, Step: r.Step, Time: r.Time, EventID: r.Event.EventID, Type: r.Event.Type,
-		CausalEventID: r.Event.CausalEventID, Payload: r.Event.Payload}
+		Salience: r.Event.Salience, CausedBy: r.Event.CausedBy, Payload: r.Event.Payload}
+}
+
+// keepVisible drops the causes an actor may not know about.
+func keepVisible(causes []string, visible map[string]bool) []string {
+	var out []string
+	for _, id := range causes {
+		if visible[id] {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (m *Mem) CheckpointSteps() ([]uint64, error) {

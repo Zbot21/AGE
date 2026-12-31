@@ -222,7 +222,7 @@ func TestGateJump(t *testing.T) {
 	jump := func(abi.WorldReadOnly, []abi.ActionRequest, []abi.ControlInput) (abi.GateDecision, error) {
 		return abi.GateDecision{Status: abi.GateJump}, nil
 	}
-	var cause string
+	var cause []string
 	m := &mock{gate: jump, manifest: abi.CartridgeManifest{InitHook: "init", Hooks: []string{"collapse", "ruin"}},
 		hook: func(name string, in abi.ExecInput) (abi.ExecOutput, error) {
 			ctx := in.World.(abi.IDAllocator)
@@ -232,10 +232,10 @@ func TestGateJump(t *testing.T) {
 			case "collapse":
 				id := ctx.NextEventID()
 				s := schedule("r", in.Time+200, "ruin")
-				s.Scheduled.CausalEventID = id
+				s.Scheduled.CausedBy = []string{id}
 				return abi.ExecOutput{Mutations: []abi.Mutation{s}, Events: []abi.Event{{EventID: id, Type: "collapse", Visibility: []string{"public"}}}}, nil
 			}
-			cause = in.ScheduledEvent.CausalEventID
+			cause = in.ScheduledEvent.CausedBy
 			return abi.ExecOutput{Events: []abi.Event{{Type: "ruin", Visibility: []string{"public"}}}}, nil
 		}}
 	e := start(t, m, trio, Options{})
@@ -245,8 +245,8 @@ func TestGateJump(t *testing.T) {
 		}
 	}
 	evs, err := e.Chronicle("p1", 0, 0)
-	if err != nil || len(evs) != 2 || cause != evs[0].EventID || evs[1].CausalEventID != cause || evs[1].Time != 205 {
-		t.Fatalf("cause %q did not carry across time: %+v %v", cause, evs, err)
+	if err != nil || len(evs) != 2 || !reflect.DeepEqual(cause, []string{evs[0].EventID}) || !reflect.DeepEqual(evs[1].CausedBy, cause) || evs[1].Time != 205 {
+		t.Fatalf("causes %q did not carry across time: %+v %v", cause, evs, err)
 	}
 	_, err = e.Step()
 	wantHalt(t, err, "empty scheduled event queue")
@@ -532,10 +532,12 @@ func TestArbitration(t *testing.T) {
 func TestChronicleScoping(t *testing.T) {
 	m := &mock{gate: always("turn", 1), manifest: abi.CartridgeManifest{OnStepEnd: []abi.HookSpec{{Name: "h"}}},
 		hook: func(_ string, in abi.ExecInput) (abi.ExecOutput, error) {
-			id := in.World.(abi.IDAllocator).NextEventID()
+			ctx := in.World.(abi.IDAllocator)
+			id, id2 := ctx.NextEventID(), ctx.NextEventID()
 			return abi.ExecOutput{Events: []abi.Event{
 				{EventID: id, Type: "plot", Visibility: []string{"actor:p1", "role:dm"}},
-				{Type: "bang", Visibility: []string{"public"}, CausalEventID: id},
+				{EventID: id2, Type: "spark", Visibility: []string{"public"}},
+				{Type: "bang", Visibility: []string{"public"}, Salience: 85, CausedBy: []string{id, id2}},
 				{Type: "note"}}}, nil // no visibility: DM only
 		}}
 	mem := store.Backend(store.NewMem(store.Meta{}))
@@ -548,7 +550,7 @@ func TestChronicleScoping(t *testing.T) {
 		if _, _, err := e.RunUntilBlocked(5); err != nil {
 			t.Fatal(err)
 		}
-		for actor, perStep := range map[string]int{"p1": 2, "p2": 1, "dm": 3} {
+		for actor, perStep := range map[string]int{"p1": 3, "p2": 2, "dm": 4} {
 			evs, err := e.Chronicle(actor, 0, 0)
 			if err != nil || len(evs) != 5*perStep {
 				t.Fatalf("%s: %d events, %v", actor, len(evs), err)
@@ -557,8 +559,12 @@ func TestChronicleScoping(t *testing.T) {
 				if ev.Seq != uint64(i+1) {
 					t.Errorf("%s: event %d has seq %d", actor, i, ev.Seq)
 				}
-				if ev.Type == "bang" && (ev.CausalEventID == "") != (actor == "p2") {
-					t.Errorf("%s: cause %q", actor, ev.CausalEventID)
+				want := 2
+				if actor == "p2" { // the plot is hidden, the spark is not
+					want = 1
+				}
+				if ev.Type == "bang" && (len(ev.CausedBy) != want || ev.Salience != 85) {
+					t.Errorf("%s: %+v", actor, ev)
 				}
 			}
 			page, err := e.Chronicle(actor, 2, 2)
@@ -647,7 +653,10 @@ func TestHotPathIsolation(t *testing.T) {
 // FlushEvery groups transactions, but never lets an observed step be lost.
 func TestFlushEvery(t *testing.T) {
 	db, path := createDB(t, store.SQLiteOptions{Driver: sqlprobe.Driver})
-	m := &mock{gate: always("turn", 1)}
+	m := &mock{gate: always("turn", 1), manifest: abi.CartridgeManifest{OnStepEnd: []abi.HookSpec{{Name: "bang"}}},
+		hook: func(string, abi.ExecInput) (abi.ExecOutput, error) {
+			return abi.ExecOutput{Events: []abi.Event{{Type: "bang", Visibility: []string{"public"}}}}, nil
+		}}
 	e, err := New(db, Cartridge{Runtime: m}, trio, Options{FlushEvery: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -912,5 +921,199 @@ func TestSubmitAndRunIsBounded(t *testing.T) {
 	res, err := e.SubmitAndRun(act("p1", "a", "go", 0, nil))
 	if err != nil || res[0].Status != "pending" || e.Last().Step != maxStepsPerSubmit {
 		t.Fatalf("%+v %v at step %d", res, err, e.Last().Step)
+	}
+}
+
+// ---- Tab 2, Section 6: Milestone 1 refinements ----
+
+func TestExecMode(t *testing.T) {
+	mode := ""
+	base := awaitAll(2, []string{"go"}, "p1", "p2")
+	var saw []int64
+	m := &mock{verbs: []abi.VerbSpec{{Name: "go"}}, manifest: abi.CartridgeManifest{InitHook: "init"},
+		hook: func(string, abi.ExecInput) (abi.ExecOutput, error) { return out(create("pot", "pot", nil, "")) },
+		gate: func(w abi.WorldReadOnly, p []abi.ActionRequest, c []abi.ControlInput) (abi.GateDecision, error) {
+			d, err := base(w, p, c)
+			d.ExecMode = mode
+			return d, err
+		},
+		verb: func(_ string, in abi.ExecInput) (abi.ExecOutput, error) {
+			saw = append(saw, num(in.World, "pot", "n"))
+			return out(add("pot", "n", 1))
+		}}
+	e := start(t, m, trio, Options{})
+	for i, md := range []string{"", abi.ExecSequential} {
+		mode = md
+		id, at := fmt.Sprint(i), uint64(i)
+		if res, err := e.SubmitAndRun(act("p1", id, "go", at, nil), act("p2", id, "go", at, nil)); err != nil || res[1].Status != "committed" {
+			t.Fatalf("%q: %+v %v", md, res, err)
+		}
+	}
+	if !reflect.DeepEqual(saw, []int64{0, 1, 2, 3}) { // each action sees the one before it
+		t.Fatalf("actions saw %v", saw)
+	}
+	for _, md := range []string{abi.ExecSimultaneous, "parallel"} {
+		mode = ""
+		e := start(t, m, trio, Options{})
+		before := e.Last()
+		mode = md
+		_, err := e.SubmitAndRun(act("p1", "x", "go", 0, nil), act("p2", "x", "go", 0, nil))
+		wantHalt(t, err, "exec_mode")
+		if !errors.Is(err, ErrUnsupportedExecMode) || e.Last() != before {
+			t.Fatalf("%q: %v at %+v", md, err, e.Last())
+		}
+	}
+}
+
+// TestObserverMetadata plays the same game with and without rationale and
+// model_id: they must reach input_log and nothing else.
+func TestObserverMetadata(t *testing.T) {
+	const secret, model = "I will betray p2", "model-x"
+	play := func(b store.Backend, rationale, modelID string) (seen string, last store.StepRow) {
+		note := func(v any) { seen += fmt.Sprintf("%+v\n", v) }
+		base := awaitAll(2, []string{"go", "crash"}, "p1", "p2")
+		m := &mock{verbs: []abi.VerbSpec{{Name: "go"}, {Name: "crash"}},
+			gate: func(w abi.WorldReadOnly, p []abi.ActionRequest, c []abi.ControlInput) (abi.GateDecision, error) {
+				note(p)
+				return base(w, p, c)
+			},
+			arbitrate: func(in abi.ArbitrateInput) (abi.ArbitrateOutput, error) {
+				note(in.Requests)
+				return abi.ArbitrateOutput{OrderedRequests: in.Requests}, nil
+			},
+			verb: func(name string, in abi.ExecInput) (abi.ExecOutput, error) {
+				in.World = nil
+				note(in)
+				if name == "crash" {
+					panic("x")
+				}
+				return abi.ExecOutput{Events: []abi.Event{{Type: "went", Visibility: []string{"public"}}}}, nil
+			}}
+		var lines bytes.Buffer
+		e, err := New(b, Cartridge{Runtime: m}, trio, Options{JSONL: &lines})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, c := act("p1", "1", "go", 0, nil), act("p2", "1", "crash", 0, nil)
+		bad := act("p1", "2", "fly", 1, nil)
+		for _, q := range []*abi.ActionRequest{&a, &c, &bad} {
+			q.Rationale, q.ModelID = rationale, modelID
+		}
+		res, err := e.SubmitAndRun(a, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		note(res)
+		res, _ = e.Submit(bad)
+		note(res)
+		for _, actor := range []string{"dm", "p1", "p2"} {
+			v, _ := e.View(actor)
+			evs, _ := e.Chronicle(actor, 0, 0)
+			note(v)
+			note(evs)
+		}
+		audit, _ := b.Audit(1, 10) // step 0 prints pointers
+		note(audit)
+		return seen + lines.String(), e.Last()
+	}
+	db, _ := createDB(t, store.SQLiteOptions{})
+	with, a := play(db, secret, model)
+	without, b := play(store.NewMem(store.Meta{WorldSeed: 42}), "", "")
+	if strings.Contains(with, secret) || strings.Contains(with, model) {
+		t.Fatalf("observer metadata leaked:\n%s", with)
+	}
+	if with != without || a != b {
+		t.Fatalf("observer metadata changed the run:\n%s\n%s", with, without)
+	}
+	rows, err := db.InputsAfter(3, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("%d rows, %v", len(rows), err)
+	}
+	for _, r := range rows { // the rejected one included
+		if r.Rationale != secret || r.ModelID != model || r.ObservedViewHash != nil {
+			t.Errorf("logged %+v", r)
+		}
+	}
+}
+
+func TestSalienceRange(t *testing.T) {
+	for salience, ok := range map[int64]bool{-1: false, 0: true, 100: true, 101: false} {
+		m := &mock{gate: awaitAll(1, []string{"go"}, "p1"), verbs: []abi.VerbSpec{{Name: "go"}},
+			verb: func(string, abi.ExecInput) (abi.ExecOutput, error) {
+				return abi.ExecOutput{Events: []abi.Event{{Type: "x", Salience: salience}}}, nil
+			}}
+		res, err := start(t, m, trio, Options{}).SubmitAndRun(act("p1", "1", "go", 0, nil))
+		if err != nil || (res[0].Status == "committed") != ok {
+			t.Errorf("salience %d: %+v %v", salience, res, err)
+		}
+	}
+}
+
+// TestScopedWakes runs a night of mafia chat: town must not notice that steps
+// are being committed.
+func TestScopedWakes(t *testing.T) {
+	actors := []abi.ActorRecord{{ActorID: "m1", Role: "mafia"}, {ActorID: "m2", Role: "mafia"}, {ActorID: "t1", Role: "town"}, {ActorID: "t2", Role: "town"}}
+	m := &mock{verbs: []abi.VerbSpec{{Name: "say", StalenessPolicy: abi.StalenessRevalidate}, {Name: "vote"}},
+		manifest: abi.CartridgeManifest{InitHook: "init"},
+		hook:     func(string, abi.ExecInput) (abi.ExecOutput, error) { return out(create("phase", "phase", nil, "")) },
+		gate: func(w abi.WorldReadOnly, p []abi.ActionRequest, _ []abi.ControlInput) (abi.GateDecision, error) {
+			d := abi.GateDecision{Status: abi.GateWait, StepKind: "chat"}
+			d.AwaitedActors = []abi.AwaitedActor{{ActorID: "m1", AllowedVerbs: []string{"say"}}, {ActorID: "m2", AllowedVerbs: []string{"say"}}}
+			if num(w, "phase", "day") == 1 {
+				for i := range d.AwaitedActors {
+					d.AwaitedActors[i].AllowedVerbs = []string{"vote"}
+				}
+				d.AwaitedActors = append(d.AwaitedActors, abi.AwaitedActor{ActorID: "t1", AllowedVerbs: []string{"vote"}})
+			}
+			if len(p) > 0 {
+				d.Status, d.RunRequestIDs = abi.GateRun, ids(p)
+			}
+			return d, nil
+		},
+		verb: func(_ string, in abi.ExecInput) (abi.ExecOutput, error) {
+			o := abi.ExecOutput{Events: []abi.Event{{Type: "message", Visibility: []string{"role:mafia"}}}}
+			if in.Args["dawn"].Bool {
+				o.Mutations = []abi.Mutation{add("phase", "day", 1)}
+			}
+			return o, nil
+		}}
+	m.verbs[0].Params = []abi.ParamSpec{{Name: "dawn", Type: "bool"}}
+	e := start(t, m, actors, Options{})
+	type sub struct {
+		name string
+		ch   <-chan Wake
+	}
+	var subs []sub
+	for _, a := range actors {
+		for _, events := range []bool{false, true} {
+			ch, cancel := e.Subscribe(a.ActorID, events)
+			defer cancel()
+			subs = append(subs, sub{fmt.Sprint(a.ActorID, " ", events), ch})
+		}
+	}
+	say := func(actor, id string, args props) map[string]Wake {
+		t.Helper()
+		q := abi.ActionRequest{RequestID: id, ActorID: actor, Role: "mafia", Verb: "say", Args: args}
+		if res, err := e.SubmitAndRun(q); err != nil || res[0].Status != "committed" {
+			t.Fatalf("%+v %v", res, err)
+		}
+		woken := map[string]Wake{}
+		for _, s := range subs {
+			select {
+			case w := <-s.ch:
+				woken[s.name] = w
+			default:
+			}
+		}
+		return woken
+	}
+	// m1 acted; m2 hears it only if it listens for events; town sleeps on.
+	if got, want := say("m1", "a", nil), (map[string]Wake{"m1 false": {1, 0, true}, "m1 true": {1, 0, true}, "m2 true": {1, 0, true}}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("night chat woke %v, want %v", got, want)
+	}
+	// Dawn changes who is awaited and with what: t2 is still not concerned.
+	got := say("m2", "b", props{"dawn": abi.Bool(true)})
+	if _, town := got["t2 true"]; town || len(got) != 6 || !got["t1 false"].Awaited {
+		t.Fatalf("dawn woke %v", got)
 	}
 }

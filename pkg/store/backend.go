@@ -12,11 +12,16 @@ import (
 	"github.com/Zbot21/AGE/pkg/abi"
 )
 
-// Meta identifies a run.
+// Meta identifies a run. RunID and the lineage fields let tools walk a tree of
+// forked saves; like CreatedAt they are never hashed or shown to cartridges.
 type Meta struct {
 	WorldSeed   uint64
 	HashVersion string
 	CreatedAt   string
+	RunID       string
+	ParentRunID string  // empty unless this run is a fork
+	ForkStep    *uint64 // nil unless this run is a fork
+	ForkNote    string
 }
 
 // CartridgeVersion is a versioned cartridge snapshot, in effect for every step
@@ -68,6 +73,14 @@ type InputRow struct {
 	Args         map[string]abi.Value
 	Status       string
 	Result       json.RawMessage
+
+	// Observer metadata: recorded for story tools, never replayed, hashed,
+	// passed to rules or returned to actors.
+	Rationale string
+	ModelID   string
+	// ObservedViewHash is the SHA-256 of the view the transport served at
+	// BasisStep. Transports fill it from Milestone 3 on; until then it is nil.
+	ObservedViewHash []byte
 }
 
 // AsOf returns the row as it stood right after the given step committed.
@@ -97,10 +110,10 @@ type AuditRow struct {
 	Detail    string
 }
 
-// EventRef links a chronicle event to its raw, unscrubbed cause.
+// EventRef links a chronicle event to its raw, unscrubbed causes.
 type EventRef struct {
-	EventID       string `json:"event_id"`
-	CausalEventID string `json:"causal_event_id,omitempty"`
+	EventID  string   `json:"event_id"`
+	CausedBy []string `json:"caused_by,omitempty"`
 }
 
 // EngineDetail is the Detail payload of an AuditEngine row.
@@ -117,16 +130,17 @@ type EventRow struct {
 }
 
 // ActorEvent is a chronicle event as one actor may see it: Seq is contiguous
-// per actor, the visibility list is withheld, and a cause the actor cannot see
-// is blanked.
+// per actor, the visibility list is withheld, and causes the actor cannot see
+// are removed.
 type ActorEvent struct {
-	Seq           uint64               `json:"seq"`
-	Step          uint64               `json:"step"`
-	Time          uint64               `json:"time"`
-	EventID       string               `json:"event_id"`
-	Type          string               `json:"type"`
-	CausalEventID string               `json:"causal_event_id,omitempty"`
-	Payload       map[string]abi.Value `json:"payload"`
+	Seq      uint64               `json:"seq"`
+	Step     uint64               `json:"step"`
+	Time     uint64               `json:"time"`
+	EventID  string               `json:"event_id"`
+	Type     string               `json:"type"`
+	Salience int64                `json:"salience,omitempty"`
+	CausedBy []string             `json:"caused_by,omitempty"`
+	Payload  map[string]abi.Value `json:"payload"`
 }
 
 // Checkpoint is a compressed full-state snapshot.

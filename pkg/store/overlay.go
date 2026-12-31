@@ -709,11 +709,15 @@ func (o *Overlay) applyScheduled(m *abi.Mutation) error {
 			return err
 		}
 	}
-	for _, f := range [][2]string{{"target_entity_id", ev.TargetEntityID}, {"causal_event_id", ev.CausalEventID}} {
-		if err := validText(f[0], f[1]); err != nil {
+	if err := validText("target_entity_id", ev.TargetEntityID); err != nil {
+		return err
+	}
+	for _, id := range ev.CausedBy {
+		if err := validID("caused_by", id); err != nil {
 			return err
 		}
 	}
+	ev.CausedBy = append([]string{}, ev.CausedBy...)
 	if err := abi.ValidateMap(ev.Payload); err != nil {
 		return err
 	}

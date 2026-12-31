@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -57,7 +59,7 @@ func TestGoldenVectors(t *testing.T) {
 		&abi.ActorRecord{ActorID: "p1", Role: "player", EntityID: "mon_1", Active: true},
 		&abi.ActorRecord{ActorID: "p2", Role: "player"},
 		&abi.ScheduledEvent{EventID: "sch_1", DueTime: 7, ScheduledSeq: 1, HookName: "shell_expires", TargetEntityID: "mon_1",
-			CausalEventID: "ev_4", Payload: sv(map[string]abi.Value{"turns": abi.Int(2)})},
+			CausedBy: []string{"ev_4", "ev_2"}, Payload: sv(map[string]abi.Value{"turns": abi.Int(2)})},
 		&abi.EngineState{ScheduledSeq: 1, AllocSeq: 12, EventSeq: 4, PromptSteps: map[string]uint64{"p2": 2, "p1": 3}},
 	}
 	for i, r := range recs {
@@ -81,8 +83,8 @@ func TestGoldenVectors(t *testing.T) {
 	check("world at 5", HashWorld(g).Root(5), want.R5)
 	check("world at 6", HashWorld(g).Root(6), want.R6)
 	check("events", EventsHash([]abi.Event{
-		{EventID: "ev_1", Type: "hit", Visibility: []string{"public"}, Payload: sv(map[string]abi.Value{"dmg": abi.Int(4)})},
-		{EventID: "ev_2", Type: "secret", Visibility: []string{"actor:p1", "role:dm"}, CausalEventID: "ev_1"},
+		{EventID: "ev_1", Type: "hit", Visibility: []string{"public"}, Salience: 25, Payload: sv(map[string]abi.Value{"dmg": abi.Int(4)})},
+		{EventID: "ev_2", Type: "secret", Visibility: []string{"actor:p1", "role:dm"}, Salience: 100, CausedBy: []string{"ev_1", "ev_0"}},
 	}), want.Ev)
 	check("no events", EventsHash(nil), want.Ev0)
 }
@@ -116,7 +118,7 @@ func randomBatch(r *rand.Rand) []abi.Mutation {
 		case 11:
 			out[i] = abi.Mutation{Op: "unlink", Relation: rel()}
 		case 12:
-			out[i] = abi.Mutation{Op: "schedule_event", Scheduled: &abi.ScheduledEvent{EventID: fmt.Sprintf("s%d", r.IntN(20)), DueTime: r.Uint64N(9), HookName: "h"}}
+			out[i] = abi.Mutation{Op: "schedule_event", Scheduled: &abi.ScheduledEvent{EventID: fmt.Sprintf("s%d", r.IntN(20)), DueTime: r.Uint64N(9), HookName: "h", CausedBy: []string{"ev_b", "ev_a"}[:r.IntN(3)]}}
 		case 13:
 			out[i] = abi.Mutation{Op: "cancel_event", Scheduled: &abi.ScheduledEvent{EventID: fmt.Sprintf("s%d", r.IntN(20))}}
 		}
@@ -380,8 +382,18 @@ func TestSQLiteReloadMatches(t *testing.T) {
 	if !reflect.DeepEqual(dumpOf(NewOverlay(st.Graph)), dumpOf(NewOverlay(g))) || st.Row != row || st.PromptVerbs["p"][0] != "go" {
 		t.Fatal("reloaded state differs")
 	}
-	if m, err := db.Meta(); err != nil || m.WorldSeed != 1<<64-1 || m.HashVersion != "AGE_MERKLE16_V1" || m.CreatedAt == "" {
+	if m, err := db.Meta(); err != nil || m.WorldSeed != 1<<64-1 || m.HashVersion != "AGE_MERKLE16_V1" || m.CreatedAt == "" || m.RunID == "" || m.ParentRunID != "" || m.ForkStep != nil {
 		t.Fatalf("meta: %+v %v", m, err)
+	}
+	// Beat-sheet and cause lookups must be served by indexes.
+	for q, index := range map[string]string{
+		`SELECT * FROM chronicle_events WHERE salience >= 70 ORDER BY salience DESC, step`: "chronicle_events_salience",
+		`SELECT seq FROM chronicle_events WHERE event_id = 'x'`:                            "sqlite_autoindex_chronicle_events_1",
+	} {
+		plan, err := query(db, func(r *sql.Rows) (s string, err error) { var x int; return s, r.Scan(&x, &x, &x, &s) }, "EXPLAIN QUERY PLAN "+q)
+		if err != nil || len(plan) != 1 || !strings.Contains(plan[0], index) {
+			t.Errorf("%s: plan %q %v", q, plan, err)
+		}
 	}
 	var mode string
 	if err := db.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {

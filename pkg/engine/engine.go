@@ -20,7 +20,7 @@ import (
 
 // EngineVersion pins the rules of this package. Bump it whenever a change could
 // alter a state hash, an events hash or an input result.
-const EngineVersion = "0.3.1-m1"
+const EngineVersion = "0.3.2-m1"
 
 const (
 	defaultRequestCache = 4096
@@ -78,6 +78,10 @@ func (e *HaltError) Error() string {
 
 func (e *HaltError) Unwrap() error { return e.Err }
 
+// ErrUnsupportedExecMode is wrapped by the halt that follows a gate asking for
+// simultaneous execution, which arrives in Milestone 5.
+var ErrUnsupportedExecMode = errors.New("engine: unsupported exec_mode")
+
 // ErrClosed is returned after Close.
 var ErrClosed = errors.New("engine: closed")
 
@@ -99,7 +103,7 @@ type StepReport struct {
 	EndReason string
 }
 
-// Wake tells a subscriber that a step committed.
+// Wake tells a subscriber that a step concerned its actor.
 type Wake struct {
 	Step, Time uint64
 	Awaited    bool // the gate is now waiting for this actor
@@ -113,6 +117,7 @@ type input struct {
 	dirty bool // queued in Engine.dirty
 }
 
+// request is the action as rules see it: without the observer metadata.
 func (in *input) request() abi.ActionRequest {
 	r := &in.row
 	return abi.ActionRequest{RequestID: r.RequestID, BasisStep: r.BasisStep, ActorID: r.ActorID, Role: r.Role, Verb: r.Verb, Args: r.Args}
@@ -160,9 +165,9 @@ type Engine struct {
 }
 
 type subscription struct {
-	actor string
-	every bool
-	ch    chan Wake
+	actor  string
+	events bool
+	ch     chan Wake
 }
 
 func newEngine(b store.Backend, opts Options) (*Engine, error) {
@@ -470,10 +475,13 @@ func (e *Engine) Await(ctx context.Context, actorID, requestID string) (Result, 
 	}
 }
 
-// Subscribe delivers a Wake when the gate awaits the actor after a step, or
-// after every step if every is set. A slow reader sees only the latest Wake.
-func (e *Engine) Subscribe(actorID string, every bool) (<-chan Wake, func()) {
-	s := &subscription{actorID, every, make(chan Wake, 1)}
+// Subscribe delivers a Wake when a step settles one of the actor's actions, or
+// changes whether the gate awaits the actor or with which verbs. With events
+// set, a step that emits an event visible to the actor wakes it too. Any other
+// step stays silent, so an actor learns nothing from the timing of steps that
+// do not concern it. A slow reader sees only the latest Wake.
+func (e *Engine) Subscribe(actorID string, events bool) (<-chan Wake, func()) {
+	s := &subscription{actorID, events, make(chan Wake, 1)}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.subs[s] = struct{}{}

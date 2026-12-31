@@ -134,7 +134,7 @@ func AppendScheduledEvent(b []byte, s *ScheduledEvent) []byte {
 	b = appendU64(b, s.ScheduledSeq)
 	b = appendStr(b, s.HookName)
 	b = appendStr(b, s.TargetEntityID)
-	b = appendStr(b, s.CausalEventID)
+	b = appendStrs(b, s.CausedBy)
 	return AppendMap(b, s.Payload)
 }
 
@@ -153,7 +153,8 @@ func AppendEvent(b []byte, e *Event) []byte {
 	b = appendStr(append(b, TagEvent), e.EventID)
 	b = appendStr(b, e.Type)
 	b = appendStrs(b, e.Visibility)
-	b = appendStr(b, e.CausalEventID)
+	b = appendU64(b, uint64(e.Salience))
+	b = appendStrs(b, e.CausedBy)
 	return AppendMap(b, e.Payload)
 }
 
@@ -313,7 +314,7 @@ func DecodeRecord(b []byte) (any, error) {
 		out = &ActorRecord{ActorID: r.str(), Role: r.str(), EntityID: r.str(), Active: r.bool()}
 	case TagScheduledEvent:
 		out = &ScheduledEvent{EventID: r.str(), DueTime: r.u64(), ScheduledSeq: r.u64(), HookName: r.str(),
-			TargetEntityID: r.str(), CausalEventID: r.str(), Payload: r.mapValue()}
+			TargetEntityID: r.str(), CausedBy: r.strs(), Payload: r.mapValue()}
 	case TagEngineState:
 		s := &EngineState{ScheduledSeq: r.u64(), AllocSeq: r.u64(), EventSeq: r.u64(), PromptSteps: map[string]uint64{}}
 		for n := r.count(); n > 0 && r.err == nil; n-- {

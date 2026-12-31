@@ -512,8 +512,9 @@ func Fork(src store.Backend, step uint64, dst store.Backend) error {
 	return dst.Write(&store.Commit{Changes: store.AllChanges(st.Graph), PromptVerbs: st.PromptVerbs})
 }
 
-// ForkSQLite forks a save file into a new self-contained save file at out.
-func ForkSQLite(db string, step uint64, out string, opts store.SQLiteOptions) (err error) {
+// ForkSQLite forks a save file into a new self-contained save file at out,
+// recording where it branched off and an optional note.
+func ForkSQLite(db string, step uint64, out, note string, opts store.SQLiteOptions) (err error) {
 	src, err := store.OpenSQLite(db, opts)
 	if err != nil {
 		return err
@@ -523,7 +524,7 @@ func ForkSQLite(db string, step uint64, out string, opts store.SQLiteOptions) (e
 	if err != nil {
 		return err
 	}
-	dst, err := store.CreateSQLite(out, store.Meta{WorldSeed: meta.WorldSeed}, opts)
+	dst, err := store.CreateSQLite(out, store.Meta{WorldSeed: meta.WorldSeed, ParentRunID: meta.RunID, ForkStep: &step, ForkNote: note}, opts)
 	if err != nil {
 		return err
 	}

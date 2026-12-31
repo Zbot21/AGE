@@ -223,11 +223,11 @@ func loadDuel(bundle []byte) (Cartridge, error) {
 				ev := ctx.NextEventID()
 				dmg := 1 + rng.Int64N(6) + bonus
 				return abi.ExecOutput{Mutations: []abi.Mutation{add(target, "hp", -dmg), set(target, "last.hit_by", abi.Str(ev))},
-					Events: []abi.Event{{EventID: ev, Type: "hit", Visibility: []string{"public"}, Payload: props{"dmg": abi.Int(dmg)}}}}, nil
+					Events: []abi.Event{{EventID: ev, Type: "hit", Visibility: []string{"public"}, Salience: dmg, Payload: props{"dmg": abi.Int(dmg)}}}}, nil
 			case "poison":
 				ev := ctx.NextEventID()
 				s := schedule(ctx.AllocID("psn"), in.Time+1+rng.Uint64N(6), "poison")
-				s.Scheduled.TargetEntityID, s.Scheduled.CausalEventID = target, ev
+				s.Scheduled.TargetEntityID, s.Scheduled.CausedBy = target, []string{ev}
 				return abi.ExecOutput{Mutations: []abi.Mutation{s}, Events: []abi.Event{{EventID: ev, Type: "poisoned", Visibility: []string{"actor:" + in.ActorID}}}}, nil
 			case "summon":
 				id := ctx.AllocID("min")
@@ -315,6 +315,7 @@ func playDuel(t testing.TB, e *Engine, r *rand.Rand, until uint64) {
 			case len(sent) > 0 && r.IntN(10) == 0:
 				q = sent[r.IntN(len(sent))] // retry of an old request
 			}
+			q.Rationale, q.ModelID = fmt.Sprint("secret thought ", n), "model-x"
 			reqs = append(reqs, q)
 			sent = append(sent, q)
 		}
