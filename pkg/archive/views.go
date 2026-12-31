@@ -106,8 +106,10 @@ func (r *Reader) reconstruct(a *store.InputRow) (ViewStatus, error) {
 	if a.BasisStep > last.Step {
 		return ViewNotReproduced, nil
 	}
-	if err := r.follow(); err != nil {
-		return "", err
+	if a.ArrivalSeq > r.log.through { // an interval at hand may lack what came before it
+		if err := r.follow(); err != nil {
+			return "", err
+		}
 	}
 	iv, err := r.interval(a.BasisStep)
 	if errors.Is(err, ErrVersion) {
