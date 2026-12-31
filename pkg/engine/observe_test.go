@@ -83,7 +83,9 @@ func TestRecordedViewMatchesTheAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	look("p1")
+	look("p1")
 	wantView(t, db2, second, "p1")
+	look("p2")
 	wantView(t, db2, look("p2"), "p2")
 	if row := inputsOf(t, e)[0]; !bytes.Equal(row.ObservedViewHash, mustHash(t, second)) {
 		t.Errorf("the action is based on view %x", row.ObservedViewHash)
@@ -144,7 +146,7 @@ func TestObservationQueries(t *testing.T) {
 				seen += fmt.Sprintln(who, v.Step, evs, more)
 			}
 			for after := uint64(0); ; {
-				rows, next, err := e.VisibleEvents(who, []string{"a", "b"}, after, 2)
+				rows, next, err := e.VisibleEvents(who, map[string]string{"dm": "dm"}[who], []string{"a", "b"}, after, 2)
 				if err != nil {
 					t.Fatal(err)
 				}

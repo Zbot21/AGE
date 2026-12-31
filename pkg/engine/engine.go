@@ -490,7 +490,15 @@ func (e *Engine) Await(ctx context.Context, actorID, requestID string) (Result, 
 				delete(e.waiters, k)
 			}
 		}
-		return res, nil
+		select {
+		case r, ok := <-ch: // settled just before the lock was free
+			if ok {
+				return r, nil
+			}
+			return res, e.err
+		default:
+			return res, nil
+		}
 	}
 }
 

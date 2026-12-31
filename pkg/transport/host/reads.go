@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"sync"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	"github.com/Zbot21/AGE/pkg/store"
@@ -44,6 +45,7 @@ type chroniclePage struct {
 // Chronicle returns, as JSON, the events the actor saw after its own sequence
 // number since.
 func (h *Host) Chronicle(actorID string, since uint64) ([]byte, error) {
+	since = min(since, 1<<62)
 	evs, err := h.e.Chronicle(actorID, since, maxPage+1)
 	if err != nil {
 		return nil, h.hide(err)
@@ -83,7 +85,7 @@ const (
 	evtForged     = "message_forged"
 	relMember     = "MEMBER_OF"
 	relPosted     = "POSTED_IN"
-	archiveChunk  = 1000
+	archiveChunk  = 500
 	policyFull    = "full_on_join"
 	visiblePublic = "public"
 	visibleRole   = "role"
@@ -158,6 +160,7 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 	page := channelPage{ChannelID: channelID, Messages: []message{}, Step: view.Step, Affordances: orEmpty(view.Affordances)}
 	found := map[int64]message{}
 	var all, readable bool // the actor sees the truth; the actor may read here at all
+	var role string
 	var first, archived int64
 	start := int64(min(after, 1<<62)) + 1
 	err = h.e.Read(actorID, func(actor abi.ActorRecord, w abi.WorldReadOnly) error {
@@ -174,7 +177,8 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 				}
 			}
 		}
-		all = actor.Role == RoleDM || actor.Role == "observer"
+		role = actor.Role
+		all = role == RoleDM || actor.Role == "observer"
 		public := ch.Props["visibility_mode"].String == visiblePublic
 		byRole := ch.Props["visibility_mode"].String == visibleRole &&
 			slices.ContainsFunc(ch.Props["allowed_roles"].List, func(v abi.Value) bool { return v.String == actor.Role })
@@ -205,7 +209,7 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 	}
 
 	if start <= archived {
-		if err := h.archived(actorID, channelID, all, max(start, first), archived, found); err != nil {
+		if err := h.archived(marksKey{actorID, role, channelID}, all, max(start, first), archived, int(limit), found); err != nil {
 			return nil, h.hide(err)
 		}
 	}
@@ -235,26 +239,82 @@ func messageOf(p map[string]abi.Value, all bool) message {
 	return m
 }
 
+// marks remember how far into the chronicle an actor must look for the messages of
+// a channel, so that paging through a long one does not start over every time. A
+// mark is a cursor before which the actor sees no message beyond seq. Events never
+// change, and what a role shows of them does not either, so marks stay true.
+type marks struct {
+	mu sync.Mutex
+	m  map[marksKey][]mark
+}
+
+type marksKey struct{ actor, role, channel string }
+
+type mark struct {
+	cursor uint64
+	seq    int64
+}
+
+// before returns the furthest cursor that is not beyond any message from seq first.
+func (m *marks) before(k marksKey, first int64) (best mark) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, x := range m.m[k] { // both fields grow
+		if x.seq < first {
+			best = x
+		}
+	}
+	return best
+}
+
+func (m *marks) add(k marksKey, x mark) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.m == nil {
+		m.m = map[marksKey][]mark{}
+	}
+	if have := m.m[k]; len(have) == 0 || have[len(have)-1].cursor < x.cursor {
+		m.m[k] = append(have, x)
+	}
+}
+
 // archived adds the messages from first to last that are no longer in the world,
-// as far as the actor's chronicle has them. A message was compacted only after
-// it was delivered, so its arrival is on record: as message_posted if it arrived
-// at once, else as message_delivered.
-func (h *Host) archived(actorID, channelID string, all bool, first, last int64, found map[int64]message) error {
+// as far as the actor's chronicle has them; it may stop after limit+1. A message
+// was compacted only after it was delivered, so its arrival is on record: as
+// message_posted if it arrived at once, else as message_delivered.
+func (h *Host) archived(key marksKey, all bool, first, last int64, limit int, found map[int64]message) error {
 	types := []string{evtPosted, evtDelivered}
 	if all {
 		types = append(types, evtForged)
 	}
 	due, author := map[int64]int64{}, map[int64]string{}
 	old := map[int64]message{}
-	for cursor := uint64(0); ; {
-		rows, next, err := h.e.VisibleEvents(actorID, types, cursor, archiveChunk)
+	// Without a gap in the seqs nothing that arrives later can come in between.
+	enough := func() bool {
+		for seq := first; seq <= first+int64(limit); seq++ {
+			_, a := old[seq]
+			_, b := found[seq]
+			if !a && !b {
+				return false
+			}
+		}
+		return true
+	}
+	for at := h.marks.before(key, first); ; {
+		// One chunk more than enough: a forgery is on record right after its message.
+		done := enough()
+		rows, next, err := h.e.VisibleEvents(key.actor, key.role, types, at.cursor, archiveChunk)
 		if err != nil {
 			return err
 		}
 		for _, r := range rows {
 			p := r.Event.Payload
 			seq := p["seq"].Int64
-			if p["channel_id"].String != channelID || seq < first || seq > last {
+			if p["channel_id"].String != key.channel {
+				continue
+			}
+			at.seq = max(at.seq, seq)
+			if seq < first || seq > last {
 				continue
 			}
 			if _, hot := found[seq]; hot {
@@ -264,16 +324,17 @@ func (h *Host) archived(actorID, channelID string, all bool, first, last int64, 
 				author[seq] = p["true_sender_id"].String
 				continue
 			}
-			if at, travels := p["deliver_at_time"]; travels { // sent, not yet arrived
-				due[seq] = at.Int64
+			if t, travels := p["deliver_at_time"]; travels { // sent, not yet arrived
+				due[seq] = t.Int64
 				continue
 			}
 			old[seq] = messageOf(p, all)
 		}
-		if len(rows) < archiveChunk {
+		if done || len(rows) < archiveChunk {
 			break
 		}
-		cursor = next
+		at.cursor = next
+		h.marks.add(key, at)
 	}
 	for seq, m := range old {
 		if all {

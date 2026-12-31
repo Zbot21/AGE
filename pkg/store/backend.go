@@ -161,15 +161,13 @@ type ActorEvent struct {
 }
 
 // ViewRow is the snapshot an actor was served at one step, as canonical JSON,
-// and its SHA-256. Observer metadata: never hashed into the world or replayed.
+// and its SHA-256. It supersedes the row for the same step and actor, unless the
+// log has an action based on that. Observer metadata: never hashed into the world or replayed.
 type ViewRow struct {
 	Step     uint64
 	ActorID  string
 	Hash     []byte
 	Snapshot []byte
-	// Replace supersedes the row for the same step and actor. Without it that row
-	// stays if the log has an action based on it.
-	Replace bool
 }
 
 // ReadRow is one read-only query an actor made. Observer metadata.
@@ -222,6 +220,8 @@ type Backend interface {
 	ConnectionInputs() ([]InputRow, error)                        // arrival order, rejected ones excluded
 	LastArrival() (uint64, error)
 	FindRequest(actorID, requestID string) (InputRow, bool, error)
+	// FindControl looks up the latest control input with a non-empty control_id.
+	FindControl(actorID, controlID string) (InputRow, bool, error)
 	Audit(from, to uint64) ([]AuditRow, error)
 	Events(from, to uint64) ([]EventRow, error)
 	Chronicle(scopes []string, sinceSeq uint64, limit int) ([]ActorEvent, error)

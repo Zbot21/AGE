@@ -21,7 +21,8 @@ var ErrMalformed = errors.New("engine: malformed request")
 const verbUpgrade = "cartridge_upgrade"
 
 // Submit admits actions and makes them durable, without running a step. The
-// result of each is pending or rejected, or the original result of a retry.
+// result of each is pending or rejected, or the original result of a retry. A
+// request without a role gets the one its actor has now.
 func (e *Engine) Submit(reqs ...abi.ActionRequest) ([]Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -68,6 +69,9 @@ func (e *Engine) admitAll(reqs []abi.ActionRequest) error {
 	}
 	e.phase(1)
 	for i := range reqs {
+		if a, ok := store.NewOverlay(e.graph).GetActor(reqs[i].ActorID); ok && reqs[i].Role == "" {
+			reqs[i].Role = a.Role
+		}
 		if err := checkRequest(&reqs[i]); err != nil {
 			return err
 		}
@@ -122,12 +126,41 @@ func (e *Engine) control(c abi.ControlInput, model string) (Result, error) {
 	return res, e.flush()
 }
 
-// ControlAndRun is Control followed by at most one step, which consumes the
-// control if the gate can run now. The result is then committed, else pending.
-func (e *Engine) ControlAndRun(c abi.ControlInput) (Result, error) {
+// ErrEnded is returned by ControlAndRun when the gate has ended the run.
+var ErrEnded = errors.New("engine: the run has ended")
+
+// ControlAndRun is Control for a client: at most one step follows, which consumes
+// the control if the gate can run now. The result is then committed, else
+// pending. A repeated ControlID does nothing and gets the result as it is now.
+// model goes to the log's observer column.
+func (e *Engine) ControlAndRun(c abi.ControlInput, model string) (Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	res, err := e.control(c, "")
+	if e.err != nil {
+		return Result{}, e.err
+	}
+	if c.ControlID != "" {
+		if err := e.flush(); err != nil {
+			return Result{}, err
+		}
+		row, ok, err := e.backend.FindControl(c.ActorID, c.ControlID)
+		if err != nil {
+			return Result{}, err
+		}
+		if ok {
+			res := Result{Status: row.Status}
+			if len(row.Result) > 0 {
+				err = json.Unmarshal(row.Result, &res)
+			}
+			return res, err
+		}
+	}
+	if gate, err := e.gate(); err != nil {
+		return Result{}, err
+	} else if gate.Status == abi.GateEnded {
+		return Result{}, ErrEnded
+	}
+	res, err := e.control(c, model)
 	if err != nil || res.Status != store.StatusPending {
 		return res, err
 	}

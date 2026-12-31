@@ -139,6 +139,9 @@ func TestMalformedRequests(t *testing.T) {
 	if got := web.Post("/v1/actions", `{"request_id":"`+strings.Repeat("x", 2<<20)+`"}`); got.HTTP != 413 {
 		t.Errorf("a huge body: %d", got.HTTP)
 	}
+	if got := p1.MustRead("age://view/chronicle?since_seq=18446744073709551615"); !strings.HasPrefix(got, `{"events":[],`) {
+		t.Errorf("after the last possible event: %s", got)
+	}
 	for _, uri := range []string{"age://view/chronicle?since_seq=x", "age://view/chronicle?since_seq=-1", "age://view", "age://view/state/ref", "age://view/channel/den", "file:///etc/passwd", "age://view/state?%zz"} {
 		if got, err := p1.Read(uri); err == nil {
 			t.Errorf("%s: %s", uri, got)

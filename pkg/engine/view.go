@@ -93,19 +93,15 @@ func (e *Engine) Read(actorID string, f func(actor abi.ActorRecord, w abi.WorldR
 }
 
 // VisibleEvents returns chronicle events of the given types that the actor may
-// see, after a cursor. Like the world given to Read, the rows are for the
-// transport: they name hidden causes and audiences.
-func (e *Engine) VisibleEvents(actorID string, types []string, after uint64, limit int) ([]store.EventRow, uint64, error) {
+// see in a role, after a cursor. Like the world given to Read, which also tells
+// the role, the rows are for the transport: they name hidden causes and audiences.
+func (e *Engine) VisibleEvents(actorID, role string, types []string, after uint64, limit int) ([]store.EventRow, uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.flush(); err != nil {
 		return nil, after, err
 	}
-	actor, ok := store.NewOverlay(e.graph).GetActor(actorID)
-	if !ok {
-		return nil, after, fmt.Errorf("engine: no actor %q", actorID)
-	}
-	return e.backend.VisibleEvents(scopesOf(actor), types, after, limit)
+	return e.backend.VisibleEvents(scopesOf(&abi.ActorRecord{ActorID: actorID, Role: role}), types, after, limit)
 }
 
 // RecordRead logs a read-only query of an actor with a hash of its result, if
@@ -150,7 +146,7 @@ func (e *Engine) serve(actorID string) (abi.StateSnapshot, error) {
 	e.served[actorID] = append(seen, now)
 	if record {
 		e.views = slices.DeleteFunc(e.views, func(r store.ViewRow) bool { return r.Step == v.Step && r.ActorID == actorID })
-		e.views = append(e.views, store.ViewRow{Step: v.Step, ActorID: actorID, Hash: now.hash, Snapshot: body, Replace: i >= 0})
+		e.views = append(e.views, store.ViewRow{Step: v.Step, ActorID: actorID, Hash: now.hash, Snapshot: body})
 	}
 	return v, nil
 }

@@ -91,6 +91,15 @@ func (m *Mem) FindRequest(actorID, requestID string) (InputRow, bool, error) {
 	return m.inputs[i], true, nil
 }
 
+func (m *Mem) FindControl(actorID, controlID string) (InputRow, bool, error) {
+	for i := len(m.inputs) - 1; i >= 0 && controlID != ""; i-- {
+		if r := &m.inputs[i]; r.Kind == KindControl && r.ActorID == actorID && r.RequestID == controlID {
+			return *r, true, nil
+		}
+	}
+	return InputRow{}, false, nil
+}
+
 // stepRange returns the half-open index range of rows with step in [from, to].
 func stepRange[T any](rows []T, from, to uint64, step func(*T) uint64) (int, int) {
 	lo, hi := 0, len(rows)

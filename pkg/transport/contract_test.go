@@ -167,6 +167,9 @@ func TestControls(t *testing.T) {
 	if again := r.want(ref.Post("/v1/controls", force), "committed"); again.Step != 1 || again.State.Step != 1 {
 		t.Errorf("the repeated control: %s", again.Raw)
 	}
+	if row := r.inputs(); row[len(row)-1].ModelID == "" {
+		t.Errorf("the referee's model is not logged: %+v", row[len(row)-1])
+	}
 	var forced, defaults int
 	for _, row := range r.inputs() {
 		if row.Verb == "force_advance_step" {
@@ -208,7 +211,55 @@ func TestBlockedCallsEnd(t *testing.T) {
 	select {
 	case got := <-out:
 		r.want(got, "pending")
+		r.refused(p1.Act("b", 0, "use_move", tackle()), "run_stopped")
+		r.want(p1.Act("a", 0, "use_move", tackle()), "pending") // what was logged stays known
+		r.refused(r.http("ref").Post("/v1/controls", args{"kind": "advance"}), "run_stopped")
 	case <-time.After(5 * time.Second):
 		t.Error("the call still blocks")
 	}
+}
+
+// quiet is a run whose last step concerns only a. A control waits until a acts.
+const quiet = `
+def g(world, pending, controls):
+    if world.time() >= 1:
+        return gate.ended("done")
+    return gate.run("x", 1, requests = pending) if pending else gate.wait({"a": ["nod"]})
+cartridge(name = "quiet", version = "1", check_gate = g, project_view = lambda ctx, w: lens.view(), verbs = [verb("nod", lambda ctx, w, args: None, roles = ["p"])])`
+
+func TestEndIsKnownToAll(t *testing.T) {
+	r := serve(t, setup{cart: inline(t, quiet), actors: []abi.ActorRecord{{ActorID: "a", Role: "p"}, {ActorID: "eve", Role: "spectator"}, {ActorID: "ref", Role: "dm"}}})
+	ref := r.http("ref")
+	c1 := args{"kind": "advance", "control_id": "c1"}
+	r.want(ref.Post("/v1/controls", c1), "pending")
+	r.want(ref.Post("/v1/controls", c1), "pending")
+	eve := r.mcp("eve")
+	out := make(chan reply)
+	start := time.Now()
+	go func() { out <- eve.Call("wait_for_turn", args{"since_step": 0}) }()
+	time.Sleep(50 * time.Millisecond)
+	r.want(r.http("a").Act("1", 0, "nod", nil), "committed")
+	r.want(<-out, "ended")
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("eve learned of the end after %s", took)
+	}
+
+	// A repeated control tells what became of it, also when its result came later
+	// and the run is over.
+	if got := r.want(ref.Post("/v1/controls", c1), "committed"); got.Step != 1 {
+		t.Errorf("the control: %s", got.Raw)
+	}
+	n := 0
+	for _, row := range r.inputs() {
+		if row.Verb == "advance" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the control is in the log %d times", n)
+	}
+	if got := ref.Post("/v1/controls", args{"kind": "advance", "control_id": "c2"}); got.HTTP != 409 {
+		t.Errorf("a new control: %s", got.Raw)
+	}
+	r.verify()
 }

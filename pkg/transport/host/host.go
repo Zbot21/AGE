@@ -29,7 +29,6 @@ const (
 
 	eventsPerAnswer = 100 // chronicle events embedded in an answer
 	maxPage         = 1000
-	controlsKept    = 1024 // answers remembered by control_id
 )
 
 // Remote is an actor who acts over the network or over stdio.
@@ -62,20 +61,24 @@ func refuse(status int, code, format string, a ...any) *Error {
 	return &Error{status, code, fmt.Sprintf(format, a...)}
 }
 
+func stopped() *Error {
+	return refuse(http.StatusServiceUnavailable, "run_stopped", "the run has stopped")
+}
+
 // Host serves one engine to its remote actors.
 type Host struct {
 	e       *engine.Engine
 	opts    Options
 	tokens  map[[sha256.Size]byte]string // actor by hash of the token
+	marks   marks
 	remotes map[string]*remote
 	kick    chan struct{} // something was submitted
 	ctx     context.Context
 	stop    context.CancelFunc
 	logMu   sync.Mutex
 
-	controlMu sync.Mutex
-	controls  map[string]engine.Result // by actor and control_id
-	order     []string                 // keys of controls, oldest first
+	ended   chan struct{} // closed when Run finds that the run has ended
+	endOnce sync.Once
 }
 
 // remote is what the host knows about one actor.
@@ -97,7 +100,7 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]string{}, remotes: map[string]*remote{},
-		kick: make(chan struct{}, 1), ctx: ctx, stop: stop, controls: map[string]engine.Result{}}
+		kick: make(chan struct{}, 1), ctx: ctx, stop: stop, ended: make(chan struct{})}
 	for _, r := range opts.Remotes {
 		sum := sha256.Sum256([]byte(r.Token))
 		if _, ok := e.Actor(r.ActorID); !ok {
@@ -170,7 +173,11 @@ func (h *Host) Run(ctx context.Context) (engine.StepReport, error) {
 			return engine.StepReport{}, err
 		}
 		rep, err := h.e.Step()
-		if err != nil || rep.Status == abi.GateEnded {
+		if err == nil && rep.Status == abi.GateEnded {
+			h.endOnce.Do(func() { close(h.ended) })
+			return rep, nil
+		}
+		if err != nil {
 			return rep, err
 		}
 		if rep.Committed {
@@ -300,7 +307,7 @@ func (h *Host) hide(err error) error {
 		if !errors.Is(err, engine.ErrClosed) {
 			h.logf("%v", err)
 		}
-		return refuse(http.StatusServiceUnavailable, "run_stopped", "the run has stopped")
+		return stopped()
 	}
 	h.logf("%v", err)
 	return refuse(http.StatusInternalServerError, "internal", "the request could not be processed")
@@ -371,6 +378,9 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 		return nil, h.hide(err)
 	}
 	if !known {
+		if h.ctx.Err() != nil {
+			return nil, stopped()
+		}
 		verbs, err := h.e.Verbs(actor.Role)
 		if err != nil {
 			return nil, h.hide(err)
@@ -382,7 +392,8 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 			return nil, refuse(http.StatusBadRequest, "rationale_required", "this run requires a rationale with every action; send it again with one")
 		}
 	}
-	results, err := h.e.Submit(abi.ActionRequest{RequestID: a.RequestID, BasisStep: a.BasisStep, ActorID: actorID, Role: actor.Role,
+	// The engine fills in the role: it may have changed since.
+	results, err := h.e.Submit(abi.ActionRequest{RequestID: a.RequestID, BasisStep: a.BasisStep, ActorID: actorID,
 		Verb: a.Verb, Args: a.Args, Rationale: a.Rationale, ModelID: h.remotes[actorID].model})
 	if err != nil {
 		return nil, h.hide(err)
@@ -440,6 +451,8 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 			}
 			select {
 			case <-change:
+			case <-h.ended: // the last step may not concern everybody
+				status = StatusEnded
 			case <-ctx.Done():
 				status = store.StatusPending
 			}
@@ -467,32 +480,19 @@ func (h *Host) Control(actorID string, c abi.ControlInput) (*Answer, error) {
 	if c.Kind != "force_advance_step" && c.Kind != "advance" {
 		return nil, refuse(http.StatusBadRequest, "unknown_control", "kind must be force_advance_step or advance")
 	}
-	c.ActorID = actorID
-	h.controlMu.Lock()
-	defer h.controlMu.Unlock()
-	since := h.e.Last().Step
-	key := actorID + "\x00" + c.ControlID
-	res, repeated := h.controls[key]
-	if !repeated {
-		v, err := h.e.Peek(actorID)
-		if err != nil {
-			return nil, h.hide(err)
-		}
-		if v.Status == abi.GateEnded {
-			return nil, refuse(http.StatusConflict, "run_ended", "the run has ended")
-		}
-		if res, err = h.e.ControlAndRun(c); err != nil {
-			return nil, h.hide(err)
-		}
-		if c.ControlID != "" {
-			h.controls[key], h.order = res, append(h.order, key)
-			if len(h.order) > controlsKept {
-				delete(h.controls, h.order[0])
-				h.order = h.order[1:]
-			}
-		}
-		h.Kick()
+	if h.ctx.Err() != nil {
+		return nil, stopped()
 	}
+	c.ActorID = actorID
+	since := h.e.Last().Step
+	res, err := h.e.ControlAndRun(c, h.remotes[actorID].model)
+	if errors.Is(err, engine.ErrEnded) {
+		return nil, refuse(http.StatusConflict, "run_ended", "the run has ended")
+	}
+	if err != nil {
+		return nil, h.hide(err)
+	}
+	h.Kick()
 	return h.answer(actorID, since, Answer{Status: res.Status, RequestID: c.ControlID, Code: res.Code, Message: res.Message, Step: res.Step})
 }
 

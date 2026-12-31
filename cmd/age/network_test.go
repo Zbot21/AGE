@@ -343,3 +343,23 @@ func TestRequireRationaleAtTheTerminal(t *testing.T) {
 		t.Errorf("asked %d times:\n%s", n, out)
 	}
 }
+
+func TestRecordViewsInMemory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	monbattle := filepath.Join(repository, "cartridges", "monbattle")
+	args := append([]string{"run", monbattle, "--seed", "42", "--memory-only"}, bots...)
+	if a, b := age(t, 0, "", args...), age(t, 0, "", append(args, "--record-views")...); hashes(a) != hashes(b) || hashes(a) == "" {
+		t.Errorf("%s\n%s", a, b)
+	}
+	if left, _ := filepath.Glob("*"); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
+var repository = func() string {
+	dir, err := filepath.Abs("../..")
+	if err != nil {
+		panic(err)
+	}
+	return dir
+}()

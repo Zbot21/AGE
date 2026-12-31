@@ -69,8 +69,8 @@ CREATE INDEX chronicle_events_step ON chronicle_events (step);
 CREATE TABLE chronicle_scopes (scope TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (scope, seq)) WITHOUT ROWID;
 ` + observerSchema
 
-// observerSchema holds what --record-views writes. It is also run on opening a
-// save file made before these tables existed.
+// observerSchema holds what --record-views writes, and an index for repeated
+// controls. It is also run on opening a save file made before they existed.
 const observerSchema = `
 CREATE TABLE IF NOT EXISTS actor_views (
 	step INTEGER NOT NULL, actor_id TEXT NOT NULL, view_hash BLOB NOT NULL, snapshot_zstd BLOB NOT NULL,
@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS actor_views (
 CREATE TABLE IF NOT EXISTS actor_resource_reads (
 	id INTEGER PRIMARY KEY, step INTEGER NOT NULL, actor_id TEXT NOT NULL, resource_uri TEXT NOT NULL,
 	query_json TEXT NOT NULL, result_hash BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS input_log_control ON input_log (actor_id, request_id) WHERE request_id <> '' AND kind = 'control';
 `
 
 // The codecs of actor_views.snapshot_zstd. Both are safe for concurrent use.
@@ -327,12 +328,10 @@ func (w *writer) commit(c *Commit) {
 	}
 	for i := range c.Views {
 		v := &c.Views[i]
-		onConflict := `ON CONFLICT (step, actor_id) DO UPDATE SET view_hash = excluded.view_hash, snapshot_zstd = excluded.snapshot_zstd`
-		if !v.Replace { // the row is from before the run was resumed or forked
-			onConflict += ` WHERE NOT EXISTS (SELECT 1 FROM input_log i WHERE i.actor_id = excluded.actor_id AND i.request_id <> ''
-				AND i.kind IN ('action', 'bot_action') AND i.basis_step = excluded.step AND i.observed_view_hash = actor_views.view_hash)`
-		}
-		w.exec(`INSERT INTO actor_views VALUES (?, ?, ?, ?) `+onConflict,
+		w.exec(`INSERT INTO actor_views VALUES (?, ?, ?, ?) ON CONFLICT (step, actor_id)
+			DO UPDATE SET view_hash = excluded.view_hash, snapshot_zstd = excluded.snapshot_zstd
+			WHERE NOT EXISTS (SELECT 1 FROM input_log i WHERE i.actor_id = excluded.actor_id AND i.request_id <> ''
+				AND i.kind IN ('action', 'bot_action') AND i.basis_step = excluded.step AND i.observed_view_hash = actor_views.view_hash)`,
 			int64(v.Step), v.ActorID, v.Hash, zstdEncoder().EncodeAll(v.Snapshot, nil))
 	}
 	for i := range c.Reads {
@@ -545,6 +544,15 @@ func (s *SQLite) FindRequest(actorID, requestID string) (InputRow, bool, error) 
 	}
 	rows, err := query(s, scanInput, `SELECT * FROM input_log WHERE actor_id = ? AND request_id = ?
 		AND request_id <> '' AND kind IN ('action', 'bot_action')`, actorID, requestID)
+	if err != nil || len(rows) == 0 {
+		return InputRow{}, false, err
+	}
+	return rows[0], true, nil
+}
+
+func (s *SQLite) FindControl(actorID, controlID string) (InputRow, bool, error) {
+	rows, err := query(s, scanInput, `SELECT * FROM input_log WHERE actor_id = ? AND request_id = ?
+		AND request_id <> '' AND kind = 'control' ORDER BY arrival_seq DESC LIMIT 1`, actorID, controlID)
 	if err != nil || len(rows) == 0 {
 		return InputRow{}, false, err
 	}

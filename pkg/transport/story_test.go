@@ -200,7 +200,7 @@ func talk(t *testing.T, window int64, views bool) *rig {
 	}
 	advance := func() {
 		t.Helper()
-		if _, err := r.e.ControlAndRun(abi.ControlInput{Kind: "advance", ActorID: "ref"}); err != nil {
+		if _, err := r.e.ControlAndRun(abi.ControlInput{Kind: "advance", ActorID: "ref"}, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -353,6 +353,44 @@ func TestReadChannel(t *testing.T) {
 	}
 	small.verify()
 	big.verify()
+}
+
+// A transcript of many chunks reads the same forwards, from the middle and again.
+func TestLongScrollback(t *testing.T) {
+	const total = 1300
+	r := serve(t, setup{cart: load(t, parley, obj{"hot_window": abi.Int(5)}), actors: folk, stopped: true})
+	for i := range total {
+		a := obj{"channel_id": abi.Str("den"), "body": abi.Str(fmt.Sprint("m", i+1))}
+		if i%100 == 6 {
+			a["claimed_sender_id"] = abi.Str("bob") // ann forges
+		}
+		who := "ann"
+		if i%3 == 0 && i%100 != 6 {
+			who = "bob"
+		}
+		if res, err := r.e.SubmitAndRun(abi.ActionRequest{RequestID: fmt.Sprint(i), ActorID: who, Role: "player", BasisStep: r.e.Last().Step, Verb: "post_message", Args: a}); err != nil || res[0].Status != "committed" {
+			t.Fatal(res, err)
+		}
+	}
+	for _, who := range []string{"bob", "ref"} {
+		c := r.mcp(who)
+		for _, after := range []int64{1200, 0, 600, 499, 1290, 3} {
+			for {
+				p := r.page(c, args{"channel_id": "den", "after_seq": after, "limit": 200})
+				if want := min(200, total-after); int64(len(p.Messages)) != want || p.More != (total-after > 200) {
+					t.Fatalf("%s after %d: %d messages, more %t", who, after, len(p.Messages), p.More)
+				}
+				for i, m := range p.Messages {
+					if m.Seq != after+int64(i)+1 || m.Body != fmt.Sprint("m", m.Seq) || who == "ref" && m.Forged != (m.Seq%100 == 7) {
+						t.Fatalf("%s after %d: message %d is %+v", who, after, i, m)
+					}
+				}
+				if after = p.Next; !p.More {
+					break
+				}
+			}
+		}
+	}
 }
 
 func TestChannelToolOnlyWithChannels(t *testing.T) {
