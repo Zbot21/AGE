@@ -3,7 +3,7 @@
 A headless, deterministic engine for multi-agent, asymmetric and zero-player
 simulations. Pure Go, no CGO. This is Milestone 5 of spec v0.3.1 (with the v0.3.2
 hooks, the messages library and the story records from its Tab 2): the core engine,
-the Starlark cartridge runtime, the `age` command, two example cartridges, play over
+the Starlark cartridge runtime, the `age` command, example cartridges, play over
 MCP and HTTP, and steps in which everybody acts at once.
 
 - `pkg/abi`: typed values (no floats), the canonical binary codec, and the `Runtime` interface a cartridge implements
@@ -17,6 +17,7 @@ MCP and HTTP, and steps in which everybody acts at once.
 - `pkg/transport/host`: what those two share: who is calling, the action contract, and the loop that runs steps
 - `cmd/age`: the command line
 - `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
+- `cartridges/mafia`: a social deduction game for seven, with debates, secret votes, orders at night and false evidence
 - `cartridges/scarred_world`: two polities use up a deposit; 200 years later a successor joins over the network
 - `cartridges/scale_grid`: 100 foragers, or 200 at once, on 1k to 100k tiles, for benchmarks
 
@@ -53,6 +54,18 @@ The save file keeps the changes of every step, compressed. `--audit-mode full` k
 them as plain JSON and `--audit-mode off` leaves them out; `fork` then replays the inputs
 from the checkpoint before the step, which needs the run's own engine and Starlark
 version. The run itself, and its hashes, are the same in all three.
+
+`--config options.json` or `--config-json '{"max_rounds": 5}'` gives a cartridge its
+options, as a JSON object without fractions. They are saved with the run. Seven bots
+play mafia like this:
+
+```sh
+./age run cartridges/mafia --seed 7 --db mafia.sqlite --config-json '{"enable_framer": true}' \
+    $(for i in 1 2 3 4 5 6 7; do echo --actor p$i:player=bot:heuristic; done)
+```
+
+The options of mafia are listed at the top of `cartridges/mafia/setup.star`, and its
+rules in `cartridges/mafia/rules.md`.
 
 ## Playing over the network
 
