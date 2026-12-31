@@ -25,20 +25,21 @@ type Runtime struct {
 	verbOrder []*verbDecl
 	hooks     map[string]starlark.Callable
 	resolvers map[string]starlark.Callable
+	bots      map[string]starlark.Callable
 
-	checkGate, projectView starlark.Callable
-	arbitrate, validate    starlark.Callable // nil when not declared
+	checkGate, projectView             starlark.Callable
+	arbitrate, validate, defaultAction starlark.Callable // nil when not declared
 }
 
 var _ abi.Runtime = (*Runtime)(nil)
 
 // freeze makes functions that no module global refers to immutable as well.
 func (r *Runtime) freeze() {
-	fs := []starlark.Callable{r.checkGate, r.projectView, r.arbitrate, r.validate}
+	fs := []starlark.Callable{r.checkGate, r.projectView, r.arbitrate, r.validate, r.defaultAction}
 	for _, d := range r.verbOrder {
 		fs = append(fs, d.run, d.canUse)
 	}
-	for _, m := range []map[string]starlark.Callable{r.hooks, r.resolvers} {
+	for _, m := range []map[string]starlark.Callable{r.hooks, r.resolvers, r.bots} {
 		for _, f := range m {
 			fs = append(fs, f)
 		}
@@ -292,15 +293,45 @@ func cloneRelation(r abi.Relation) abi.Relation {
 	return r
 }
 
-// The rest of the ABI arrives with later milestones.
-
-func (r *Runtime) CallBot(name string, _ abi.BotInput) (abi.ActionRequest, error) {
-	return abi.ActionRequest{}, fmt.Errorf("bot %q: bots need Milestone 3", name)
+// CallBot runs a bot, which is given its actor's view and dice, and no world.
+func (r *Runtime) CallBot(name string, in abi.BotInput) (abi.ActionRequest, error) {
+	f := r.bots[name]
+	if f == nil {
+		return abi.ActionRequest{}, fmt.Errorf("there is no bot %q", name)
+	}
+	ctx := record{ctxKind, &callCtx{step: in.Step, time: in.Time, kind: in.View.StepKind, actor: in.ActorID, role: in.Role}}
+	v, err := call(f, r.maxSteps, &in.Seed, ctx, record{viewKind, &in.View})
+	if err != nil {
+		return abi.ActionRequest{}, err
+	}
+	a, ok := asRequest(v, actionKind)
+	if !ok {
+		return abi.ActionRequest{}, fmt.Errorf("bot %q returned %s, want action(...)", name, v.Type())
+	}
+	out := *a
+	out.ActorID, out.Role, out.BasisStep, out.ModelID = in.ActorID, in.Role, in.Step, "bot:"+name
+	return out, nil
 }
 
-func (r *Runtime) DefaultAction(string, string, abi.WorldReadOnly) (*abi.ActionRequest, error) {
-	return nil, nil
+// DefaultAction returns nil when the cartridge has no default for the actor.
+func (r *Runtime) DefaultAction(actorID, role string, w abi.WorldReadOnly) (*abi.ActionRequest, error) {
+	if r.defaultAction == nil {
+		return nil, nil
+	}
+	v, err := call(r.defaultAction, r.maxSteps, nil, worldCtx(w, actorID, role), record{worldKind, w})
+	if err != nil || v == starlark.None {
+		return nil, err
+	}
+	a, ok := asRequest(v, actionKind)
+	if !ok {
+		return nil, fmt.Errorf("default_action returned %s, want action(...) or None", v.Type())
+	}
+	out := *a
+	out.ActorID, out.Role, out.BasisStep = actorID, role, w.Step()
+	return &out, nil
 }
+
+// ResolveConflicts arrives with a later milestone.
 
 func (r *Runtime) ResolveConflicts(abi.ConflictInput) (abi.ConflictOutput, error) {
 	return abi.ConflictOutput{}, errors.New("resolve_conflicts needs Milestone 5")

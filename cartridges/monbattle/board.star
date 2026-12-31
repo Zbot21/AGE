@@ -16,3 +16,6 @@ def active(world, actor_id):
 
 def team(world, actor_id):
     return [world.get_entity(r.to_id) for r in world.out_edges(trainer_id(actor_id), "owns")]
+
+def owner_of(world, monster_id):
+    return world.get_entity(world.in_edges(monster_id, "owns")[0].from_id).get("actor")

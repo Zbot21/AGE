@@ -26,6 +26,14 @@ func (e *Engine) project(actorID, role string, w *world) (abi.StateSnapshot, err
 func (e *Engine) View(actorID string) (abi.StateSnapshot, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.flush(); err != nil {
+		return abi.StateSnapshot{}, err
+	}
+	return e.serve(actorID)
+}
+
+// serve projects a view and remembers its hash.
+func (e *Engine) serve(actorID string) (abi.StateSnapshot, error) {
 	v, err := e.view(actorID)
 	if err != nil {
 		return v, err
@@ -64,9 +72,6 @@ func (e *Engine) observedView(actorID string, step uint64) []byte {
 }
 
 func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
-	if err := e.flush(); err != nil {
-		return abi.StateSnapshot{}, err
-	}
 	w := e.committedWorld()
 	actor, ok := w.ov.GetActor(actorID)
 	if !ok {

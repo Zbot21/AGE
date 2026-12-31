@@ -21,6 +21,14 @@ func mon(species string, hp int64, burned bool) abi.Value {
 	return abi.Map(obj{"species": abi.Str(species), "hp": abi.Int(hp), "burned": abi.Bool(burned)})
 }
 
+// duo pits two known teams against each other.
+var duo = obj{"teams": abi.Map(obj{
+	"p1": abi.List(mon("emberling", 60, false), mon("tidefin", 72, false)),
+	"p2": abi.List(mon("tidefin", 72, false), mon("emberling", 60, false)),
+})}
+
+var cast = []abi.ActorRecord{{ActorID: "p1", Role: "player"}, {ActorID: "p2", Role: "player"}, {ActorID: "ref", Role: "dm"}, {ActorID: "fan", Role: "spectator"}}
+
 type match struct {
 	t  *testing.T
 	e  *engine.Engine
@@ -36,13 +44,18 @@ func start(t *testing.T, seed uint64, config obj) *match {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startCart(t, seed, cart)
+}
+
+func startCart(t *testing.T, seed uint64, cart engine.Cartridge) *match {
+	t.Helper()
 	db := filepath.Join(t.TempDir(), "match.db")
 	b, err := store.CreateSQLite(db, store.Meta{WorldSeed: seed}, store.SQLiteOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	e, err := engine.New(b, cart, []abi.ActorRecord{{ActorID: "p1", Role: "player"}, {ActorID: "p2", Role: "player"}, {ActorID: "ref", Role: "dm"}}, engine.Options{})
+	e, err := engine.New(b, cart, cast, engine.Options{CheckpointEvery: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,8 +298,8 @@ func TestDoubleFaintAndDraw(t *testing.T) {
 // Secrets of p2 must not reach p1 through any surface.
 func TestFogOfWar(t *testing.T) {
 	m := start(t, 3, obj{"teams": abi.Map(obj{
-		"p1": abi.List(mon("tidefin", 20, false), mon("emberling", 60, false)),
-		"p2": abi.List(mon("emberling", 60, false), mon("tidefin", 30, false)),
+		"p1": abi.List(mon("tidefin", 40, false), mon("emberling", 60, false)),
+		"p2": abi.List(mon("emberling", 8, false), mon("tidefin", 72, false)),
 	})})
 	var seen strings.Builder // everything p1 is ever told
 	note := func(v any) {
@@ -301,7 +314,7 @@ func TestFogOfWar(t *testing.T) {
 	v := m.view("p1")
 	note(v)
 	foe := find(v, "mon_3")
-	if foe == nil || foe.Props["hp_pct"].Int64 != 100 || len(foe.Props) != 4 {
+	if foe == nil || foe.Props["hp_pct"].Int64 != 25 || len(foe.Props) != 4 {
 		t.Fatalf("p1 sees the enemy monster as %+v", foe)
 	}
 	if find(v, "mon_4") != nil || find(v, "mon_2") == nil {
@@ -316,7 +329,7 @@ func TestFogOfWar(t *testing.T) {
 		t.Errorf("p1 sees actors %v and scheduled events %v", v.Actors, v.ScheduledEvents)
 	}
 	dm := m.view("ref")
-	if e := find(dm, "mon_4"); e == nil || e.Props["hp"].Int64 == 0 || len(dm.Actors) != 3 {
+	if e := find(dm, "mon_4"); e == nil || e.Props["hp"].Int64 == 0 || len(dm.Actors) != 4 {
 		t.Error("the DM must see everything")
 	}
 
@@ -426,7 +439,7 @@ func TestFogOfWar(t *testing.T) {
 }
 
 func TestVerifyRefusesOtherVersion(t *testing.T) {
-	m := start(t, 1, nil)
+	m := start(t, 1, duo)
 	m.turn("tackle", "tackle")
 	if _, err := engine.Verify(m.b, starlark.Load, engine.VerifyOptions{StarlarkVersion: "other"}); err == nil {
 		t.Error("verified under another Starlark version")
@@ -435,7 +448,7 @@ func TestVerifyRefusesOtherVersion(t *testing.T) {
 
 // A match resumed from its save file continues exactly like one never stopped.
 func TestResume(t *testing.T) {
-	a, b := start(t, 9, nil), start(t, 9, nil)
+	a, b := start(t, 9, duo), start(t, 9, duo)
 	for _, m := range []*match{a, b} {
 		m.turn("ember", "shell_guard")
 	}

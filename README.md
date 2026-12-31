@@ -1,14 +1,17 @@
 # AGE: Agentic Game Engine
 
 A headless, deterministic engine for multi-agent, asymmetric and zero-player
-simulations. Pure Go, no CGO. This is Milestone 2 of spec v0.3.1 (with the v0.3.2
-hooks from its Tab 2): the core engine and the Starlark cartridge runtime.
+simulations. Pure Go, no CGO. This is Milestone 3 of spec v0.3.1 (with the v0.3.2
+hooks and the messages library from its Tab 2): the core engine, the Starlark
+cartridge runtime, the `age` command and a full example cartridge.
 
 - `pkg/abi`: typed values (no floats), the canonical binary codec, and the `Runtime` interface a cartridge implements
 - `pkg/store`: in-memory world graph with a copy-on-write overlay, the `AGE_MERKLE16_V1` state hash, and SQLite or in-memory save files
 - `pkg/engine`: the sequential step pipeline, plus resume, verify and fork
 - `pkg/runtime/starlark`: loads cartridges and runs them behind a lazy, read-only world
-- `cartridges/monbattle`: a small two-trainer battle with fog of war
+- `pkg/transport/cli`: seats people at the terminal and cartridge bots at a run's actors
+- `cmd/age`: the command line
+- `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
 - `cartridges/scale_grid`: 100 foragers on 1k to 100k tiles, for benchmarks
 
 ```sh
@@ -16,7 +19,28 @@ CGO_ENABLED=0 go test ./...
 go test -race ./...   # the race detector itself needs CGO and a C compiler
 go test -run '^$' -bench='BenchmarkScaleRatio|BenchmarkLongHistory100k' -benchmem ./pkg/...
 go test -run '^$' -bench='BenchmarkStarlarkScaleRatio' -benchmem ./pkg/...
+go test -run '^$' -bench='BenchmarkMonbattle100Matches' -benchmem ./...
 ```
+
+## Playing
+
+```sh
+go build ./cmd/age
+./age run cartridges/monbattle --seed 42 --db match.sqlite \
+    --actor p1:player=cli --actor p2:player=bot:greedy --actor ref:dm=cli
+./age resume match.sqlite                              # everybody sits where they sat
+./age resume match.sqlite --cartridge new/monbattle    # go on under new rules
+./age replay --verify match.sqlite [--from-checkpoint]
+./age fork match.sqlite --step 5 --out other.sqlite --note "what if"
+./age inspect match.sqlite
+```
+
+People at one terminal take turns; each is shown only their own actor's view, and
+nobody is told what another has chosen. A `dm` may act before every turn, type `force`
+to let the cartridge choose for whoever is absent, or press Enter to go on. An upgrade
+with `--cartridge` keeps the config of the run and is refused when a queued event names
+a hook the new cartridge lacks. `replay --verify` refuses to run under another engine
+or Starlark version than the run was recorded with.
 
 ## Writing a cartridge
 
@@ -31,6 +55,8 @@ are reached with relative `load(...)`. There is no `print`, `math`, clock or fil
 | `check_gate` (required) | `f(world, pending, controls)` | `gate.wait`, `gate.run`, `gate.jump` or `gate.ended` |
 | `arbitrate` | `f(ctx, world, requests)` | the requests in order, `gate.cancel(request)`, `evt.*` |
 | `validate` | `f(world, dirty)` | None, or the reason why the world is broken |
+| `default_action` | `f(ctx, world)` | `action(verb, args)` for an absent actor when a step is forced, or None |
+| `bots={name: f}` | `f(ctx, view)` | `action(verb, args, rationale)`; sees only its actor's own view, including `view.affordances` |
 | `project_view` (required) | `f(ctx, world)` | `lens.view(entities, relations, actors)` |
 | `resolvers={name: f}` | `f(ctx, view)` | the choices of a `param.dynamic_enum`; sees only the actor's own view |
 
@@ -43,3 +69,26 @@ gate that runs out halts the run. The bounds stop
 endless loops, not hostile code: work inside one builtin call is not counted, and text
 made from an absurdly deep value (millions of levels) can crash the process. Run only
 cartridges you trust.
+
+## Channels and conversations
+
+`load("@age/messages.star", "messages")` brings a library for channels, messages and
+discussion phases. They are ordinary entities and relations; the engine knows nothing
+of them. The library's source goes into the save file with the cartridge, so a run
+keeps the version it started with. `pkg/runtime/starlark/testdata/parley` is a small
+cartridge that uses all of it.
+
+| Helper | Use |
+| :-- | :-- |
+| `messages.channel(id, name, visibility_mode, history_policy, ...)` | creates a channel: who reads it, whether newcomers read what came before, caps, lock, `hot_window` |
+| `messages.join(world, entity_id, channel_id, can_read, can_write, hidden_member)` | makes an entity a member from now on; `hidden_member` is a wiretap only the DM sees |
+| `messages.phase(...)`, `messages.begin_phase(world, ...)` | creates the phase entity; moves to the next phase and resets speakers, passes and counts |
+| `messages.register_verbs(registry, roles, forging, forge_roles, delays)` | adds `post_message` and `pass`, their resolver and the delivery hook to a dict of `cartridge(...)` arguments |
+| `messages.phase_gate(world, pending, controls, step_kind, time_delta, referees)` | the gate decision for `talking_stick`, `open_floor` and simultaneous phases |
+| `messages.project_channels(actor_id, role, world, window_mode, k, max_bytes)` | one entity per channel the actor may use, with a window of its messages |
+| `messages.compact_channels` | `on_step_end` hook that drops delivered messages beyond each channel's `hot_window` |
+
+A dropped message stays in the chronicle of everybody who could read it, and of nobody
+else, so what an actor can read does not depend on `hot_window`. For the same reason
+`full_on_join` needs a channel opened by role or to the public: membership alone cannot
+open past events to a newcomer.

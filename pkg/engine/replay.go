@@ -291,7 +291,23 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 				return rep, chk.explain(err)
 			}
 		default:
-			e.admitControl(abi.ControlInput{ControlID: row.RequestID, Kind: row.Verb, ActorID: row.ActorID, Payload: row.Args})
+			_, defaults, err := e.admitControl(abi.ControlInput{ControlID: row.RequestID, Kind: row.Verb, ActorID: row.ActorID, Payload: row.Args})
+			if err != nil {
+				return rep, chk.explain(err)
+			}
+			for i, in := range defaults {
+				rep.Inputs++
+				log.next()
+				got := &in.row
+				if row, err = log.peek(); err != nil {
+					return rep, err
+				}
+				if row == nil || got.ArrivalSeq != row.ArrivalSeq || got.Kind != row.Kind || got.RequestID != row.RequestID ||
+					got.ActorID != row.ActorID || got.Verb != row.Verb || !abi.Map(got.Args).Equal(abi.Map(row.Args)) {
+					return rep, &Divergence{got.Step, fmt.Sprintf("default action %d of actor %q was not recorded like that", i+1, got.ActorID)}
+				}
+				chk.expect[row.ArrivalSeq] = *row
+			}
 		}
 		if e.arrival != row.ArrivalSeq {
 			return rep, &Divergence{row.Step, fmt.Sprintf("input %d was not logged again", row.ArrivalSeq)}

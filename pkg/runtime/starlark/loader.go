@@ -1,18 +1,22 @@
 // Package starlark runs cartridges written in Starlark. A cartridge is a
 // directory holding cartridge.star and the modules it loads; it sees nothing of
-// the host: no files, network, clock or environment.
+// the host: no files, network, clock or environment. Besides its own files it may
+// load the @age/ library, which is built into this package.
 package starlark
 
 import (
+	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"slices"
 	"strings"
 
 	"go.starlark.net/starlark"
+	"go.starlark.net/starlarkstruct"
 	"go.starlark.net/syntax"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -23,7 +27,7 @@ import (
 // interpreter in go.mod, and this adapter. It is stored in every save file, and
 // replay --verify refuses to run under a different one. Bump the adapter number
 // with any change to builtins, conversions, ordering or step budgets.
-const Version = "v0.0.0-20261221180255-43101ead1d42+age.1"
+const Version = "v0.0.0-20261221180255-43101ead1d42+age.2"
 
 const (
 	mainFile = "cartridge.star"
@@ -34,6 +38,14 @@ const (
 	defaultInitMaxSteps = 1_000_000_000
 	moduleMaxSteps      = 50_000_000 // top-level code of one module
 )
+
+// stdlibPrefix marks the load paths of the library. A cartridge that loads one
+// of its modules takes the module's source into its bundle, so a run keeps the
+// version it started with whatever later releases of AGE ship.
+const stdlibPrefix = "@age/"
+
+//go:embed stdlib/*.star
+var stdlib embed.FS
 
 var fileOptions = &syntax.FileOptions{Set: true, While: true}
 
@@ -51,6 +63,9 @@ func LoadFS(fsys fs.FS, config map[string]abi.Value) (engine.Cartridge, error) {
 		if err != nil || d.IsDir() || path.Ext(p) != ".star" {
 			return err
 		}
+		if strings.HasPrefix(p, "@") {
+			return fmt.Errorf("%s: names starting with @ are reserved for the library", p)
+		}
 		src, err := fs.ReadFile(fsys, p)
 		files[p] = abi.Str(string(src))
 		return err
@@ -62,36 +77,66 @@ func LoadFS(fsys fs.FS, config map[string]abi.Value) (engine.Cartridge, error) {
 	if err := bundle.Validate(); err != nil {
 		return engine.Cartridge{}, fmt.Errorf("starlark: %w", err)
 	}
-	return Load(abi.AppendValue(nil, bundle))
+	rt, err := execute(files, config, stdlib) // adds the library modules it loads to files
+	if err != nil {
+		return engine.Cartridge{}, err
+	}
+	return engine.Cartridge{Runtime: rt, Bundle: abi.AppendValue(nil, bundle), StarlarkVersion: Version}, nil
 }
 
-// Load is the engine.Loader for bundles made by LoadDir and LoadFS.
+// Load is the engine.Loader for bundles made by LoadDir and LoadFS. It uses only
+// the sources in the bundle, never the library of this binary.
 func Load(bundle []byte) (engine.Cartridge, error) {
+	files, config, err := openBundle(bundle)
+	if err != nil {
+		return engine.Cartridge{}, err
+	}
+	rt, err := execute(files, config, nil)
+	if err != nil {
+		return engine.Cartridge{}, err
+	}
+	return engine.Cartridge{Runtime: rt, Bundle: bundle, StarlarkVersion: Version}, nil
+}
+
+// Config returns the config a bundle was made with, so that a run can be
+// upgraded to new sources under its old config.
+func Config(bundle []byte) (map[string]abi.Value, error) {
+	_, config, err := openBundle(bundle)
+	return config, err
+}
+
+func openBundle(bundle []byte) (files, config map[string]abi.Value, err error) {
 	v, err := abi.DecodeValue(bundle)
 	if err != nil {
-		return engine.Cartridge{}, fmt.Errorf("starlark: bad bundle: %w", err)
+		return nil, nil, fmt.Errorf("starlark: bad bundle: %w", err)
 	}
-	files, config := v.Map["files"], v.Map["config"]
-	if files.Kind != abi.ValMap || config.Kind != abi.ValMap {
-		return engine.Cartridge{}, errors.New("starlark: bad bundle: want files and config")
+	f, c := v.Map["files"], v.Map["config"]
+	if f.Kind != abi.ValMap || c.Kind != abi.ValMap {
+		return nil, nil, errors.New("starlark: bad bundle: want files and config")
 	}
-	l := &loader{files: files.Map, modules: map[string]*loaded{}}
+	return f.Map, c.Map, nil
+}
+
+// execute runs the modules of a cartridge and returns what it declared. Library
+// modules missing from files are read from lib, if there is one, and added.
+func execute(files, config map[string]abi.Value, lib fs.FS) (*Runtime, error) {
+	l := &loader{files: files, lib: lib, modules: map[string]*loaded{}}
 	l.globals = starlark.StringDict{
-		"config": toDict(config.Map),
+		"config": toDict(config),
 		"fx":     fxModule, "mut": mutModule, "evt": evtModule, "param": paramModule, "rng": rngModule,
-		"gate": gateModule, "lens": lensModule, "reject": reject,
+		"gate": gateModule, "lens": lensModule, "reject": reject, "action": actionBuiltin,
 		"verb": verbBuiltin, "hook": hookBuiltin,
 		"cartridge": starlark.NewBuiltin("cartridge", l.cartridge),
 		"print":     noPrint,
 	}
 	if _, err := l.load(mainFile); err != nil {
-		return engine.Cartridge{}, fmt.Errorf("starlark: %w", describe(err))
+		return nil, fmt.Errorf("starlark: %w", describe(err))
 	}
 	if l.rt == nil {
-		return engine.Cartridge{}, fmt.Errorf("starlark: %s does not call cartridge(...)", mainFile)
+		return nil, fmt.Errorf("starlark: %s does not call cartridge(...)", mainFile)
 	}
 	l.rt.freeze()
-	return engine.Cartridge{Runtime: l.rt, Bundle: bundle, StarlarkVersion: Version}, nil
+	return l.rt, nil
 }
 
 // noPrint replaces the universal print, which would write to the host's stderr.
@@ -102,6 +147,7 @@ var noPrint = starlark.NewBuiltin("print", func(*starlark.Thread, *starlark.Buil
 // loader executes the modules of one bundle, each once.
 type loader struct {
 	files   map[string]abi.Value
+	lib     fs.FS // the library, nil when files must already hold all of it
 	globals starlark.StringDict
 	modules map[string]*loaded // nil while the module is executing
 	rt      *Runtime
@@ -120,6 +166,15 @@ func (l *loader) load(name string) (starlark.StringDict, error) {
 		return m.globals, m.err
 	}
 	src, ok := l.files[name]
+	lib, isLib := strings.CutPrefix(name, stdlibPrefix)
+	if !ok && isLib && l.lib != nil {
+		b, err := fs.ReadFile(l.lib, path.Join("stdlib", lib))
+		if err != nil {
+			return nil, fmt.Errorf("there is no library module %s", name)
+		}
+		src, ok = abi.Str(string(b)), true
+		l.files[name] = src
+	}
 	if !ok {
 		return nil, fmt.Errorf("the cartridge has no file %s", name)
 	}
@@ -132,14 +187,22 @@ func (l *loader) load(name string) (starlark.StringDict, error) {
 		return l.load(target)
 	}}
 	t.SetMaxExecutionSteps(moduleMaxSteps)
-	m := &loaded{}
-	m.globals, m.err = starlark.ExecFileOptions(fileOptions, t, name, src.String, l.globals)
+	m, globals := &loaded{}, l.globals
+	if isLib { // a library module offers its functions as one namespace
+		globals = maps.Clone(globals)
+		globals["module"] = starlark.NewBuiltin("module", starlarkstruct.MakeModule)
+	}
+	m.globals, m.err = starlark.ExecFileOptions(fileOptions, t, name, src.String, globals)
 	l.modules[name] = m
 	return m.globals, m.err
 }
 
-// resolve finds a loaded module relative to the file that loads it.
+// resolve finds a loaded module relative to the file that loads it. Library
+// modules have absolute paths.
 func resolve(from, module string) (string, error) {
+	if strings.HasPrefix(module, stdlibPrefix) && fs.ValidPath(module) && !strings.ContainsAny(module, "\\:") {
+		return module, nil
+	}
 	if module == "" || strings.HasPrefix(module, "/") || strings.HasPrefix(module, "@") || strings.ContainsAny(module, "\\:") {
 		return "", fmt.Errorf("load path %q must be relative to the cartridge", module)
 	}
@@ -232,6 +295,23 @@ func optionalFunc(name string, v starlark.Value) (starlark.Callable, error) {
 	return f, nil
 }
 
+// functions reads a dict of names to functions; nil gives an empty map.
+func functions(what string, d *starlark.Dict) (map[string]starlark.Callable, error) {
+	out := map[string]starlark.Callable{}
+	if d == nil {
+		return out, nil
+	}
+	for _, kv := range d.Items() {
+		name, ok := starlark.AsString(kv[0])
+		f, isFunc := kv[1].(starlark.Callable)
+		if !ok || !isFunc {
+			return nil, fmt.Errorf("%s must map names to functions", what)
+		}
+		out[name] = f
+	}
+	return out, nil
+}
+
 var hookBuiltin = starlark.NewBuiltin("hook", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	d := &hookDecl{}
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &d.spec.Name, "run", &d.run, "step_kinds?", (*stringsV)(&d.spec.StepKinds)); err != nil {
@@ -255,13 +335,14 @@ func (l *loader) cartridge(t *starlark.Thread, b *starlark.Builtin, args starlar
 		return nil, errors.New("cartridge: use keyword arguments")
 	}
 	r := &Runtime{maxSteps: defaultMaxSteps, initMaxSteps: defaultInitMaxSteps,
-		verbs: map[string]*verbDecl{}, hooks: map[string]starlark.Callable{}, resolvers: map[string]starlark.Callable{}}
+		verbs: map[string]*verbDecl{}, hooks: map[string]starlark.Callable{}}
 	m := &r.manifest
-	var verbs, onStepEnd, hooks, init, migrate, arbitrate, validate starlark.Value
-	var resolvers *starlark.Dict
+	var verbs, onStepEnd, hooks, init, migrate, arbitrate, validate, defaultAction starlark.Value
+	var resolvers, bots *starlark.Dict
 	if err := starlark.UnpackArgs(b.Name(), nil, kwargs, "name", &m.Name, "version", &m.Version, "check_gate", &r.checkGate,
 		"project_view", &r.projectView, "verbs?", &verbs, "on_step_end?", &onStepEnd, "hooks?", &hooks, "init?", &init,
 		"on_migrate?", &migrate, "arbitrate?", &arbitrate, "validate?", &validate, "resolvers?", &resolvers,
+		"bots?", &bots, "default_action?", &defaultAction,
 		"entity_kinds?", (*stringsV)(&m.EntityKinds), "replace_pending?", &m.ReplacePending,
 		"max_steps?", &r.maxSteps, "init_max_steps?", &r.initMaxSteps); err != nil {
 		return nil, err
@@ -340,19 +421,19 @@ func (l *loader) cartridge(t *starlark.Thread, b *starlark.Builtin, args starlar
 	if r.arbitrate, err = optionalFunc("arbitrate", arbitrate); err == nil {
 		r.validate, err = optionalFunc("validate", validate)
 	}
+	if err == nil {
+		r.defaultAction, err = optionalFunc("default_action", defaultAction)
+	}
+	if err == nil {
+		r.resolvers, err = functions("resolvers", resolvers)
+	}
+	if err == nil {
+		r.bots, err = functions("bots", bots)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cartridge: %w", err)
 	}
-	if resolvers != nil {
-		for _, kv := range resolvers.Items() {
-			name, ok := starlark.AsString(kv[0])
-			f, err := optionalFunc("resolver", kv[1])
-			if !ok || f == nil || err != nil {
-				return nil, fmt.Errorf("cartridge: resolvers must map names to functions")
-			}
-			r.resolvers[name] = f
-		}
-	}
+	m.Bots = sortedKeys(r.bots)
 	for _, d := range r.verbOrder {
 		for _, p := range d.spec.Params {
 			if p.Type == "dynamic_enum" && r.resolvers[p.ResolverName] == nil {

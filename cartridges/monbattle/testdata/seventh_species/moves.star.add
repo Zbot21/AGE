@@ -1,0 +1,11 @@
+
+def mirror_dive(ctx, world, spec, user, target, foe):
+    """Hits with its target's own attack, and hurts its user by a tenth of its hp."""
+    power = fx.div(SPECIES[target.get("species")]["attack"], 2, 1)
+    return [
+        wound(ctx, spec, user, target, foe, attempt(world, spec, user, target, power)),
+        wear_down(ctx, ctx.actor_id, user, [("recoil", 10)], floor = 1),
+        evt.public("mirrored", {"monster": user.id}),
+    ]
+
+SCRIPTS["mirror_dive"] = mirror_dive

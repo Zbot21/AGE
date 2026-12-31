@@ -1,0 +1,404 @@
+// Command age runs, resumes, verifies, forks and inspects simulations.
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/Zbot21/AGE/pkg/abi"
+	"github.com/Zbot21/AGE/pkg/engine"
+	"github.com/Zbot21/AGE/pkg/runtime/starlark"
+	"github.com/Zbot21/AGE/pkg/store"
+	"github.com/Zbot21/AGE/pkg/transport/cli"
+)
+
+const usage = `age runs deterministic simulations from cartridges.
+
+  age run <cartridge_dir> --seed N [--db path | --memory-only] [--flush-every N]
+          [--checkpoint-every N] --actor <id>:<role>=<driver> ...
+  age resume <db> [--cartridge <dir>] [--actor <id>:<role>=<driver> ...]
+          [--flush-every N] [--checkpoint-every N]
+  age replay --verify <db> [--from-checkpoint]
+  age fork <db> --step N --out <new_db> [--note "..."]
+  age inspect <db>
+
+Drivers: cli (a person at this terminal), bot:<name> (a bot of the cartridge).
+run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
+resume seats every actor as before, except those named by --actor.
+`
+
+const defaultCheckpointEvery = 100
+
+// errUsage marks mistakes in the command line.
+var errUsage = errors.New("usage")
+
+func usagef(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", errUsage, fmt.Sprintf(format, a...))
+}
+
+func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
+
+// run executes one command: 0 is success, 1 a failure, 2 a usage error.
+func run(args []string, in io.Reader, out, errOut io.Writer) int {
+	commands := map[string]func([]string, io.Reader, io.Writer) error{
+		"run": runCmd, "resume": resumeCmd, "replay": replayCmd, "fork": forkCmd, "inspect": inspectCmd,
+	}
+	if len(args) == 0 || commands[args[0]] == nil {
+		if len(args) > 0 && slices.Contains([]string{"help", "-h", "-help", "--help"}, args[0]) {
+			fmt.Fprint(out, usage)
+			return 0
+		}
+		fmt.Fprint(errOut, usage)
+		return 2
+	}
+	err := commands[args[0]](args[1:], in, out)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(out, usage)
+		return 0
+	case errors.Is(err, errUsage):
+		fmt.Fprintf(errOut, "age %s: %v\n\n%s", args[0], err, usage)
+		return 2
+	}
+	fmt.Fprintf(errOut, "age %s: %v\n", args[0], err)
+	return 1
+}
+
+// parse reads flags placed before or after the one positional argument.
+func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
+	fs.SetOutput(io.Discard)
+	var pos []string
+	for {
+		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return "", err
+		} else if err != nil {
+			return "", usagef("%v", err)
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos, args = append(pos, fs.Arg(0)), fs.Args()[1:]
+	}
+	if len(pos) != 1 {
+		return "", usagef("want exactly one %s, got %d arguments", what, len(pos))
+	}
+	return pos[0], nil
+}
+
+func given(fs *flag.FlagSet, name string) (found bool) {
+	fs.Visit(func(f *flag.Flag) { found = found || f.Name == name })
+	return found
+}
+
+type seatsFlag []cli.Seat
+
+func (s *seatsFlag) String() string { return "" }
+func (s *seatsFlag) Set(v string) error {
+	seat, err := cli.ParseSeat(v)
+	*s = append(*s, seat)
+	return err
+}
+
+func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	seed := fs.Uint64("seed", 0, "")
+	db := fs.String("db", "", "")
+	memory := fs.Bool("memory-only", false, "")
+	flush := fs.Int("flush-every", 1, "")
+	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
+	var seats seatsFlag
+	fs.Var(&seats, "actor", "")
+	dir, err := parse(fs, args, "cartridge directory")
+	if err != nil {
+		return err
+	}
+	switch {
+	case !given(fs, "seed"):
+		return usagef("--seed is required")
+	case *memory && *db != "":
+		return usagef("--db and --memory-only exclude each other")
+	case len(seats) == 0:
+		return usagef("at least one --actor is required")
+	case *flush < 1:
+		return usagef("--flush-every must be at least 1")
+	}
+	cart, err := starlark.LoadDir(dir, nil)
+	if err != nil {
+		return err
+	}
+	actors := make([]abi.ActorRecord, len(seats))
+	for i, s := range seats {
+		actors[i] = abi.ActorRecord{ActorID: s.ActorID, Role: s.Role}
+	}
+	if err := cli.CheckBots(cart.Runtime.Manifest(), seats); err != nil {
+		return err
+	}
+
+	opts := engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint}
+	meta := store.Meta{WorldSeed: *seed}
+	var b store.Backend
+	if *memory {
+		if !given(fs, "checkpoint-every") {
+			opts.CheckpointEvery = 0
+		}
+		b = store.NewMem(meta)
+	} else {
+		if *db == "" {
+			*db = cart.Runtime.Manifest().Name + "-" + strconv.FormatUint(*seed, 10) + ".sqlite"
+		}
+		if err := os.MkdirAll(filepath.Dir(*db), 0o755); err != nil {
+			return err
+		}
+		file, err := store.CreateSQLite(*db, meta, store.SQLiteOptions{})
+		if err != nil {
+			return err
+		}
+		b = file
+	}
+	defer func() { err = errors.Join(err, b.Close()) }()
+	e, err := engine.New(b, cart, actors, opts)
+	if err != nil {
+		return err
+	}
+	return play(e, seats, *db, in, out)
+}
+
+// play connects the seats, runs the engine and reports how it stopped.
+func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Writer) (err error) {
+	defer func() { err = errors.Join(err, e.Close()) }()
+	if err := cli.Connect(e, seats); err != nil {
+		return err
+	}
+	term := cli.NewTerminal(in, out)
+	rep, err := cli.Play(e, seats, term)
+	if e.Err() == nil && rep.Status != abi.GateEnded {
+		if derr := cli.Disconnect(e, seats); derr != nil {
+			return errors.Join(err, derr)
+		}
+	}
+	last := e.Last()
+	switch {
+	case errors.Is(err, cli.ErrQuit):
+		fmt.Fprintf(out, "stopped at step %d, time %d", last.Step, last.Time)
+		if db != "" {
+			fmt.Fprintf(out, "; continue with: age resume %s", db)
+		}
+		fmt.Fprintln(out)
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := term.Finish(e, seats); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "ended: %s\nstep %d, time %d\nstate_hash  %s\nevents_hash %s\n", rep.EndReason, last.Step, last.Time, last.StateHash, last.EventsHash)
+	if db != "" {
+		fmt.Fprintf(out, "saved in %s\n", db)
+	}
+	return nil
+}
+
+func resumeCmd(args []string, in io.Reader, out io.Writer) (err error) {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	dir := fs.String("cartridge", "", "")
+	flush := fs.Int("flush-every", 1, "")
+	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
+	var seats seatsFlag
+	fs.Var(&seats, "actor", "")
+	db, err := parse(fs, args, "save file")
+	if err != nil {
+		return err
+	}
+	if *flush < 1 {
+		return usagef("--flush-every must be at least 1")
+	}
+	b, err := store.OpenSQLite(db, store.SQLiteOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, b.Close()) }()
+
+	var upgrade *engine.Cartridge
+	if *dir != "" {
+		versions, err := b.Versions()
+		if err != nil {
+			return err
+		}
+		if len(versions) == 0 {
+			return store.ErrNoSteps
+		}
+		config, err := starlark.Config(versions[len(versions)-1].Bundle)
+		if err != nil {
+			return err
+		}
+		cart, err := starlark.LoadDir(*dir, config)
+		if err != nil {
+			return err
+		}
+		upgrade = &cart
+	}
+	drivers, err := cli.Drivers(b)
+	if err != nil {
+		return err
+	}
+	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint})
+	if err != nil {
+		return err
+	}
+	for _, a := range e.Actors() {
+		named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
+		if d := drivers[a.ActorID]; d != "" && a.Active && !named {
+			seats = append(seats, cli.Seat{ActorID: a.ActorID, Role: a.Role, Driver: d})
+		}
+	}
+	last := e.Last()
+	fmt.Fprintf(out, "resumed at step %d, time %d\n", last.Step, last.Time)
+	return play(e, seats, db, in, out)
+}
+
+func openForReading(db string) (*store.SQLite, error) {
+	return store.OpenSQLite(db, store.SQLiteOptions{ReadOnly: true})
+}
+
+func replayCmd(args []string, _ io.Reader, out io.Writer) (err error) {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	verify := fs.Bool("verify", false, "")
+	fromCheckpoint := fs.Bool("from-checkpoint", false, "")
+	db, err := parse(fs, args, "save file")
+	if err != nil {
+		return err
+	}
+	if !*verify {
+		return usagef("replay needs --verify")
+	}
+	b, err := openForReading(db)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, b.Close()) }()
+	opts := engine.VerifyOptions{StarlarkVersion: starlark.Version}
+	if *fromCheckpoint {
+		latest := uint64(math.MaxInt64)
+		opts.FromCheckpoint = &latest
+	}
+	rep, err := engine.Verify(b, starlark.Load, opts)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "verified steps %d to %d (%d steps, %d inputs): every state_hash and events_hash matches\n", rep.FirstStep, rep.LastStep, rep.Steps, rep.Inputs)
+	return nil
+}
+
+func forkCmd(args []string, _ io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
+	step := fs.Uint64("step", 0, "")
+	to := fs.String("out", "", "")
+	note := fs.String("note", "", "")
+	db, err := parse(fs, args, "save file")
+	if err != nil {
+		return err
+	}
+	if !given(fs, "step") || *to == "" {
+		return usagef("fork needs --step and --out")
+	}
+	if err := engine.ForkSQLite(db, *step, *to, *note, store.SQLiteOptions{}); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "forked %s at step %d into %s\n", db, *step, *to)
+	return nil
+}
+
+func inspectCmd(args []string, _ io.Reader, out io.Writer) (err error) {
+	db, err := parse(flag.NewFlagSet("inspect", flag.ContinueOnError), args, "save file")
+	if err != nil {
+		return err
+	}
+	b, err := openForReading(db)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, b.Close()) }()
+	meta, err := b.Meta()
+	if err != nil {
+		return err
+	}
+	last, err := b.LastStep()
+	if err != nil {
+		return err
+	}
+	versions, err := b.Versions()
+	if err != nil {
+		return err
+	}
+	actors, err := b.Actors()
+	if err != nil {
+		return err
+	}
+	counts, err := b.Counts()
+	if err != nil {
+		return err
+	}
+	drivers, err := cli.Drivers(b)
+	if err != nil {
+		return err
+	}
+
+	line := func(name, format string, a ...any) { fmt.Fprintf(out, "%-14s %s\n", name, fmt.Sprintf(format, a...)) }
+	line("run_id", "%s", meta.RunID)
+	if meta.ParentRunID != "" {
+		line("parent_run_id", "%s", meta.ParentRunID)
+	}
+	if meta.ForkStep != nil {
+		line("fork_step", "%d", *meta.ForkStep)
+	}
+	if meta.ForkNote != "" {
+		line("fork_note", "%s", strconv.Quote(meta.ForkNote))
+	}
+	line("created_at", "%s", meta.CreatedAt)
+	line("world_seed", "%d", meta.WorldSeed)
+	line("hash_version", "%s", meta.HashVersion)
+	line("step", "%d (%s)", last.Step, last.StepKind)
+	line("time", "%d", last.Time)
+	line("state_hash", "%s", last.StateHash)
+	line("events_hash", "%s", last.EventsHash)
+	line("entities", "%d", counts.Entities)
+	line("relations", "%d", counts.Relations)
+	line("scheduled", "%d", counts.Scheduled)
+	line("events", "%d", counts.Events)
+	line("inputs", "%d (%d pending actions)", counts.Inputs, counts.Pending)
+	line("checkpoints", "%d", counts.Checkpoints)
+	fmt.Fprintln(out, "cartridge_versions")
+	for _, v := range versions {
+		name := "?" // a bundle this binary cannot load still has a version row
+		if c, err := starlark.Load(v.Bundle); err == nil {
+			m := c.Runtime.Manifest()
+			name = strings.TrimSpace(m.Name + " " + m.Version)
+		}
+		fmt.Fprintf(out, "  from step %d: %s, hash %s, engine %s, starlark %s\n", v.FromStep, name, v.CartridgeHash, v.EngineVersion, v.StarlarkVersion)
+	}
+	fmt.Fprintln(out, "actors")
+	for _, a := range actors {
+		fmt.Fprintf(out, "  %s: %s", a.ActorID, a.Role)
+		if a.EntityID != "" {
+			fmt.Fprintf(out, ", entity %s", a.EntityID)
+		}
+		if d := drivers[a.ActorID]; d != "" {
+			fmt.Fprintf(out, ", driver %s", d)
+		}
+		if !a.Active {
+			fmt.Fprint(out, ", retired")
+		}
+		fmt.Fprintln(out)
+	}
+	return nil
+}

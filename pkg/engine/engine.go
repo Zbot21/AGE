@@ -20,7 +20,7 @@ import (
 
 // EngineVersion pins the rules of this package. Bump it whenever a change could
 // alter a state hash, an events hash or an input result.
-const EngineVersion = "0.3.2-m1"
+const EngineVersion = "0.3.2-m3"
 
 const (
 	defaultRequestCache = 4096

@@ -116,5 +116,6 @@ type CartridgeManifest struct {
 	OnStepEnd      []HookSpec `json:"on_step_end,omitempty"`  // run in this exact order
 	InitHook       string     `json:"init_hook,omitempty"`    // builds the world at step 0
 	MigrateHook    string     `json:"migrate_hook,omitempty"` // on_migrate, run when a run is upgraded to this cartridge
+	Bots           []string   `json:"bots,omitempty"`         // names CallBot accepts
 	ReplacePending bool       `json:"replace_pending,omitempty"`
 }

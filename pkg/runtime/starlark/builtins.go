@@ -315,7 +315,7 @@ func random(f func(r *rng, name string, args starlark.Tuple, kwargs []starlark.T
 	return func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		r, ok := t.Local(rngLocal).(*rng)
 		if !ok {
-			return nil, fmt.Errorf("%s: only verbs, hooks and arbitrate have a seed", b.Name())
+			return nil, fmt.Errorf("%s: only verbs, hooks, arbitrate and bots have a seed", b.Name())
 		}
 		return f(r, b.Name(), args, kwargs)
 	}
@@ -452,6 +452,17 @@ var reject = starlark.NewBuiltin("reject", func(_ *starlark.Thread, b *starlark.
 		return nil, errors.New("reject: message is empty")
 	}
 	return record{rejectKind, &msg}, nil
+})
+
+// action is the choice of a bot or of default_action.
+var actionBuiltin = starlark.NewBuiltin("action", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	a := &abi.ActionRequest{}
+	var params mapV
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "verb", &a.Verb, "args?", &params, "rationale?", &a.Rationale); err != nil {
+		return nil, err
+	}
+	a.Args = params
+	return record{actionKind, a}, nil
 })
 
 // ---- lens ----

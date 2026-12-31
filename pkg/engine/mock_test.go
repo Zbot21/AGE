@@ -26,6 +26,8 @@ type mock struct {
 	arbitrate func(in abi.ArbitrateInput) (abi.ArbitrateOutput, error)
 	validate  func(w abi.WorldReadOnly, d abi.DirtySet) (bool, string, error)
 	project   func(actor, role string, w abi.WorldReadOnly) (abi.StateSnapshot, error)
+	bot       func(name string, in abi.BotInput) (abi.ActionRequest, error)
+	fallback  func(actor string, w abi.WorldReadOnly) (*abi.ActionRequest, error) // DefaultAction
 }
 
 func (m *mock) Manifest() abi.CartridgeManifest { return m.manifest }
@@ -62,11 +64,14 @@ func (m *mock) CallHook(name string, in abi.ExecInput) (abi.ExecOutput, error) {
 	}
 	return m.hook(name, in)
 }
-func (m *mock) CallBot(string, abi.BotInput) (abi.ActionRequest, error) {
-	return abi.ActionRequest{}, fmt.Errorf("no bots before Milestone 3")
+func (m *mock) CallBot(name string, in abi.BotInput) (abi.ActionRequest, error) {
+	return m.bot(name, in)
 }
-func (m *mock) DefaultAction(string, string, abi.WorldReadOnly) (*abi.ActionRequest, error) {
-	return nil, nil
+func (m *mock) DefaultAction(actor, _ string, w abi.WorldReadOnly) (*abi.ActionRequest, error) {
+	if m.fallback == nil {
+		return nil, nil
+	}
+	return m.fallback(actor, w)
 }
 func (m *mock) ArbitrateIntents(in abi.ArbitrateInput) (abi.ArbitrateOutput, error) {
 	if m.arbitrate == nil {

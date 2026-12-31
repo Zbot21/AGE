@@ -46,6 +46,8 @@ var (
 	gateKind     = &recordKind{name: "gate_decision"} // *abi.GateDecision
 	cancelKind   = &recordKind{name: "cancellation"}  // *abi.ActionRequest
 	rejectKind   = &recordKind{name: "rejection"}     // *string
+	actionKind   = &recordKind{name: "action"}        // *abi.ActionRequest
+	affordKind   = &recordKind{name: "affordance"}    // *abi.Affordance
 )
 
 func wrapEntity(e *abi.Entity) starlark.Value         { return record{entityKind, e} }
@@ -224,6 +226,10 @@ func init() {
 		"entities":  attr(func(v *abi.StateSnapshot) starlark.Value { return newList(v.Entities, wrapEntity) }),
 		"relations": attr(func(v *abi.StateSnapshot) starlark.Value { return newList(v.Relations, wrapRelation) }),
 		"actors":    attr(func(v *abi.StateSnapshot) starlark.Value { return newList(v.Actors, wrapActor) }),
+		"status":    attr(func(v *abi.StateSnapshot) starlark.Value { return str(string(v.Status)) }),
+		"affordances": attr(func(v *abi.StateSnapshot) starlark.Value { // what the actor may do now; empty for resolvers
+			return newList(v.Affordances, func(a *abi.Affordance) starlark.Value { return record{affordKind, a} })
+		}),
 		"get_entity": method("get_entity", func(r record, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			var id string
 			if err := starlark.UnpackPositionalArgs("get_entity", args, kwargs, 1, &id); err != nil {
@@ -236,6 +242,17 @@ func init() {
 				}
 			}
 			return starlark.None, nil
+		}),
+	}
+	affordKind.attrs = attrs{
+		"verb": attr(func(a *abi.Affordance) starlark.Value { return str(a.Verb) }),
+		"choices": attr(func(a *abi.Affordance) starlark.Value { // dynamic_enum parameter to its legal values
+			d := starlark.NewDict(len(a.DynamicEnums))
+			for _, p := range sortedKeys(a.DynamicEnums) {
+				d.SetKey(str(p), stringList(a.DynamicEnums[p]))
+			}
+			d.Freeze()
+			return d
 		}),
 	}
 	ctxKind.attrs = attrs{

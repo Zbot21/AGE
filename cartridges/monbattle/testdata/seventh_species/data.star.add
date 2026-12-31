@@ -1,0 +1,4 @@
+
+# A cartridge author's additions to data.star: nothing else changes but moves.star.
+SPECIES["duskowl"] = {"type": "air", "hp": 66, "attack": 48, "defense": 44, "speed": 70, "moves": ["mirror_dive", "gust"]}
+MOVES["mirror_dive"] = {"type": "air", "script": "mirror_dive", "estimate": 90}

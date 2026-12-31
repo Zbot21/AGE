@@ -74,6 +74,8 @@ type SQLiteOptions struct {
 	// Synchronous is the SQLite synchronous pragma; empty means "NORMAL", which
 	// in WAL mode survives a process crash. "FULL" also survives power loss.
 	Synchronous string
+	// ReadOnly refuses every write to the save file.
+	ReadOnly bool
 }
 
 // SQLite is a save file in WAL mode.
@@ -82,6 +84,7 @@ type SQLite struct {
 	stmts  map[string]*sql.Stmt
 	filter requestFilter
 	buf    []byte
+	ro     bool
 }
 
 // CreateSQLite makes a new save file. The path must not already exist.
@@ -149,7 +152,13 @@ func openSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{"_pragma": {"journal_mode(WAL)", "synchronous(" + opts.Synchronous + ")", "busy_timeout(5000)", "cache_size(-65536)"}}
+	pragmas := []string{"busy_timeout(5000)", "cache_size(-65536)"}
+	if opts.ReadOnly {
+		pragmas = append(pragmas, "query_only(1)")
+	} else {
+		pragmas = append(pragmas, "journal_mode(WAL)", "synchronous("+opts.Synchronous+")")
+	}
+	q := url.Values{"_pragma": pragmas}
 	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}).String()
 	db, err := sql.Open(opts.Driver, dsn)
 	if err != nil {
@@ -159,7 +168,7 @@ func openSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: opening %s: %w", path, err)
 	}
-	return &SQLite{db: db, stmts: map[string]*sql.Stmt{}}, nil
+	return &SQLite{db: db, stmts: map[string]*sql.Stmt{}, ro: opts.ReadOnly}, nil
 }
 
 // Close stores the request filter and closes the file.
@@ -585,6 +594,27 @@ func (s *SQLite) Chronicle(scopes []string, since uint64, limit int) ([]ActorEve
 	return out, nil
 }
 
+// Actors reads the actor records, sorted by ID.
+func (s *SQLite) Actors() ([]abi.ActorRecord, error) {
+	return query(s, func(r *sql.Rows) (a abi.ActorRecord, err error) {
+		return a, r.Scan(&a.ActorID, &a.Role, &a.EntityID, &a.Active)
+	}, `SELECT actor_id, role, entity_id, active FROM actors ORDER BY actor_id`)
+}
+
+// Counts summarizes the size of a save file. Pending counts actions, not the
+// controls and connections that wait for the next step to consume them.
+type Counts struct {
+	Entities, Relations, Scheduled, Events, Inputs, Pending, Checkpoints uint64
+}
+
+// Counts reads the size of the live world and of the logs.
+func (s *SQLite) Counts() (c Counts, err error) {
+	return c, s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM entities), (SELECT COUNT(*) FROM relations),
+		(SELECT COUNT(*) FROM scheduled_events), (SELECT COUNT(*) FROM chronicle_events), (SELECT COUNT(*) FROM input_log),
+		(SELECT COUNT(*) FROM input_log WHERE status = 'pending' AND kind IN ('action', 'bot_action')), (SELECT COUNT(*) FROM checkpoints)`).
+		Scan(asInt(&c.Entities), asInt(&c.Relations), asInt(&c.Scheduled), asInt(&c.Events), asInt(&c.Inputs), asInt(&c.Pending), asInt(&c.Checkpoints))
+}
+
 func (s *SQLite) CheckpointSteps() ([]uint64, error) {
 	return query(s, func(r *sql.Rows) (n uint64, err error) { return n, r.Scan(asInt(&n)) },
 		`SELECT step FROM checkpoints ORDER BY step`)
@@ -642,10 +672,13 @@ func (s *SQLite) LoadState() (*State, error) {
 		e.Meta, err = abi.DecodeMap(meta)
 		return e, err
 	})
-	load(`SELECT actor_id, role, entity_id, active FROM actors ORDER BY actor_id`, func(r *sql.Rows) (any, error) {
-		a := &abi.ActorRecord{}
-		return a, r.Scan(&a.ActorID, &a.Role, &a.EntityID, &a.Active)
-	})
+	if err == nil {
+		var actors []abi.ActorRecord
+		actors, err = s.Actors()
+		for i := range actors {
+			st.Graph.load(&actors[i])
+		}
+	}
 	load(`SELECT * FROM scheduled_events`, func(r *sql.Rows) (any, error) {
 		e := &abi.ScheduledEvent{}
 		var causes string
@@ -722,7 +755,7 @@ func (f *requestFilter) mayContain(actorID, requestID string) bool {
 // saveFilter stores the filter with the last arrival_seq it covers, so reopening
 // only scans inputs logged after it.
 func (s *SQLite) saveFilter() error {
-	if s.filter.bits == nil {
+	if s.filter.bits == nil || s.ro {
 		return nil
 	}
 	return s.inTx(func(tx *sql.Tx) error {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -12,7 +13,8 @@ import (
 )
 
 // ErrMalformed marks a request that cannot be logged faithfully: it has no
-// request_id, or holds text that is not UTF-8. It is refused without a trace.
+// request_id or one reserved for the engine, or holds text that is not UTF-8. It
+// is refused without a trace.
 var ErrMalformed = errors.New("engine: malformed request")
 
 // verbUpgrade is the logged control row that marks a cartridge change.
@@ -91,7 +93,9 @@ func (e *Engine) results(reqs []abi.ActionRequest) ([]Result, error) {
 }
 
 // Control logs a clock tick, force_advance_step, or transport connection event
-// and queues it for the gate.
+// and queues it for the gate. force_advance_step also logs the cartridge's
+// default action for every awaited actor that has not acted; the next Step runs
+// them.
 func (e *Engine) Control(c abi.ControlInput) (Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -107,7 +111,10 @@ func (e *Engine) Control(c abi.ControlInput) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	e.phase(1)
-	res := e.admitControl(c)
+	res, _, err := e.admitControl(c)
+	if err != nil {
+		return res, err
+	}
 	return res, e.flush()
 }
 
@@ -115,6 +122,13 @@ func checkRequest(r *abi.ActionRequest) error {
 	if r.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrMalformed)
 	}
+	if strings.HasPrefix(r.RequestID, reservedPrefix) {
+		return fmt.Errorf("%w: request_id may not start with %q", ErrMalformed, reservedPrefix)
+	}
+	return checkText(r)
+}
+
+func checkText(r *abi.ActionRequest) error {
 	for _, s := range []string{r.RequestID, r.ActorID, r.Role, r.Verb, r.Rationale, r.ModelID} {
 		if !utf8.ValidString(s) {
 			return fmt.Errorf("%w: text is not UTF-8", ErrMalformed)
@@ -363,8 +377,9 @@ func (e *Engine) checkArgs(spec *abi.VerbSpec, req *abi.ActionRequest, w *world)
 }
 
 // admitControl logs a control input. Connection events take effect at once, so
-// the next gate sees them through ConnectedActors.
-func (e *Engine) admitControl(c abi.ControlInput) Result {
+// the next gate sees them through ConnectedActors. defaults are the actions that
+// a force_advance_step logged for absent actors.
+func (e *Engine) admitControl(c abi.ControlInput) (res Result, defaults []*input, err error) {
 	row := store.InputRow{RequestID: c.ControlID, ActorID: c.ActorID, Kind: store.KindControl, Verb: c.Kind,
 		Args: c.Payload, Status: store.StatusPending}
 	bad := ""
@@ -379,15 +394,23 @@ func (e *Engine) admitControl(c abi.ControlInput) Result {
 		bad = "unknown_control"
 	}
 	if bad != "" {
-		res := Result{Status: store.StatusRejected, Code: bad, Step: e.nextStep()}
+		res = Result{Status: store.StatusRejected, Code: bad, Step: e.nextStep()}
 		row.Status, row.Result = res.Status, mustJSON(res)
 		e.log(row, e.nextStep())
-		return res
+		return res, nil, nil
 	}
-	e.controls = append(e.controls, e.log(row, e.nextStep()))
+	var absent []string
+	if c.Kind == "force_advance_step" {
+		if absent, err = e.absent(); err != nil {
+			return res, nil, err
+		}
+	}
+	in := e.log(row, e.nextStep())
+	defaults, err = e.forceDefaults(absent)
+	e.controls = append(e.controls, in) // only now, so that defaults were admitted by the waiting gate
 	e.applyConnection(&row)
 	e.decision = nil
-	return Result{Status: store.StatusPending}
+	return Result{Status: store.StatusPending}, defaults, err
 }
 
 func (e *Engine) applyConnection(r *store.InputRow) {
