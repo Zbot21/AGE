@@ -1,14 +1,15 @@
 # AGE: Agentic Game Engine
 
 A headless, deterministic engine for multi-agent, asymmetric and zero-player
-simulations. Pure Go, no CGO. This is Milestone 4 of spec v0.3.1 (with the v0.3.2
+simulations. Pure Go, no CGO. This is Milestone 5 of spec v0.3.1 (with the v0.3.2
 hooks, the messages library and the story records from its Tab 2): the core engine,
-the Starlark cartridge runtime, the `age` command, a full example cartridge, and
-play over MCP and HTTP.
+the Starlark cartridge runtime, the `age` command, two example cartridges, play over
+MCP and HTTP, and steps in which everybody acts at once.
 
 - `pkg/abi`: typed values (no floats), the canonical binary codec, and the `Runtime` interface a cartridge implements
 - `pkg/store`: in-memory world graph with a copy-on-write overlay, the `AGE_MERKLE16_V1` state hash, and SQLite or in-memory save files
-- `pkg/engine`: the sequential step pipeline, plus resume, verify and fork
+- `pkg/engine`: the step pipeline, sequential and simultaneous, plus resume, verify and fork
+- `pkg/conflict`: finds which actions of a simultaneous step are in each other's way, and the builtin policies
 - `pkg/runtime/starlark`: loads cartridges and runs them behind a lazy, read-only world
 - `pkg/transport/cli`: seats people at the terminal and cartridge bots at a run's actors
 - `pkg/transport/mcp`: compiles a cartridge's verbs into MCP tools and an actor's lens into resources
@@ -16,7 +17,8 @@ play over MCP and HTTP.
 - `pkg/transport/host`: what those two share: who is calling, the action contract, and the loop that runs steps
 - `cmd/age`: the command line
 - `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
-- `cartridges/scale_grid`: 100 foragers on 1k to 100k tiles, for benchmarks
+- `cartridges/scarred_world`: two polities use up a deposit; 200 years later a successor joins over the network
+- `cartridges/scale_grid`: 100 foragers, or 200 at once, on 1k to 100k tiles, for benchmarks
 
 ```sh
 CGO_ENABLED=0 go test ./...
@@ -24,6 +26,7 @@ go test -race ./...   # the race detector itself needs CGO and a C compiler
 go test -run '^$' -bench='BenchmarkScaleRatio|BenchmarkLongHistory100k' -benchmem ./pkg/...
 go test -run '^$' -bench='BenchmarkStarlarkScaleRatio' -benchmem ./pkg/...
 go test -run '^$' -bench='BenchmarkMonbattle100Matches' -benchmem ./...
+go test -run '^$' -bench='BenchmarkSimultaneousScaleRatio' -benchmem ./...
 ```
 
 ## Playing
@@ -46,6 +49,11 @@ with `--cartridge` keeps the config of the run and is refused when a queued even
 a hook the new cartridge lacks. `replay --verify` refuses to run under another engine
 or Starlark version than the run was recorded with.
 
+The save file keeps the changes of every step, compressed. `--audit-mode full` keeps
+them as plain JSON and `--audit-mode off` leaves them out; `fork` then replays the inputs
+from the checkpoint before the step, which needs the run's own engine and Starlark
+version. The run itself, and its hashes, are the same in all three.
+
 ## Playing over the network
 
 ```sh
@@ -65,6 +73,13 @@ it ends, the servers stay up for one `--action-timeout`, so that everybody can s
 The servers speak plain HTTP, so tokens cross the wire unencrypted. Listen on localhost,
 or put a proxy with TLS in front. Tokens are not saved: `age resume` prints new ones for
 actors not named by `--actor`.
+
+The rules may create actors while the run goes on. With `--mcp-http` or `--http` such an
+actor gets a token of its own, printed on standard error, unless somebody plays it
+already. It counts as connected (`world.connected_actors()`) once its client first comes.
+An actor that the rules retire loses its access at that step: its token stops working and
+its open calls and streams end. If it is created again it gets another token. Programs
+that embed `pkg/transport/host` receive the tokens through `Options.OnToken`.
 
 Every verb of the actor's role is an MCP tool, and the list stays the same from turn to
 turn. An action carries a `request_id` and, as `basis_step`, the step of the state it was
@@ -113,6 +128,8 @@ players can read. There is no `print`, `math`, clock or file access.
 | `project_view` (required) | `f(ctx, world)` | `lens.view(entities, relations, actors)` |
 | `resolvers={name: f}` | `f(ctx, view)` | the choices of a `param.dynamic_enum`; sees only the actor's own view |
 
+| `conflict_policy` | `f(ctx, world, batches, conflicts)`, or `"builtin:first_wins"`, `"builtin:reject_all"` | `resolve(accept, drop, mutations, events)`; see below |
+
 An entity put in `lens.view` straight from the world is shown whole. Build one with
 `lens.entity(id, kind, props, tags)` to show part of it.
 
@@ -122,6 +139,25 @@ gate that runs out halts the run. The bounds stop
 endless loops, not hostile code: work inside one builtin call is not counted, and text
 made from an absurdly deep value (millions of levels) can crash the process. Run only
 cartridges you trust.
+
+### Acting at the same time
+
+In a step of `exec_mode="simultaneous"` (an argument of `cartridge`, and of a single
+`gate.run`) every verb sees the world as it was before anybody acted. What they return is
+then merged. `mut.add` always adds up. Actions are in conflict when they
+
+- write the same property, tag, owner, relation, actor or scheduled event (`write_write`),
+- change what another deletes or unlinks (`delete_modify`), or
+- name the same `lock_key`, which every `mut.*` takes (`lock_contention`).
+
+An action takes effect as a whole or not at all. By default, or with
+`builtin:first_wins`, the one that `arbitrate` put first wins, and `builtin:reject_all`
+drops everybody in the conflict. A function of the cartridge can instead accept or drop
+each batch and add changes and events of its own, for instance to share what is left:
+see `ration` in `cartridges/scarred_world`. If the merged world fails `validate`, actions
+are left out one by one, the lowest in the order first, and the rest is resolved again.
+Whoever is dropped is told `action_conflict` or `invariant_violation`. Paths are compared
+as they are written: `stock` and `stock.ore` are two different properties.
 
 ## Channels and conversations
 
