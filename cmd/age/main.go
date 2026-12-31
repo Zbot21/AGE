@@ -32,6 +32,10 @@ const usage = `age runs deterministic simulations from cartridges.
   age replay --verify <db> [--from-checkpoint]
   age fork <db> --step N --out <new_db> [--note "..."]
   age inspect <db>
+  age story export <db> [--format md|jsonl] [--from N] [--to N] [--min-salience N]
+          [--include-rationales] [--include-channels] [--causal-depth N]
+          [--verify-views] [--reconstruct-views] [--strict-verify] [--out <file>]
+  age story diff <db> <forked_db> [--format md|jsonl] [--min-salience N] [--out <file>]
 
 Drivers: cli (a person at this terminal), bot:<name> (a bot of the cartridge),
 mcp-stdio (one MCP client, over standard input and output) and
@@ -49,6 +53,14 @@ Network flags of run and resume:
 --audit-mode says how the save file keeps the changes of each step: compressed
 (zstd, the default), as plain JSON (full) or not at all (off). The smaller file of
 off makes fork replay the inputs from the checkpoint before the step.
+
+story export writes what happened, hidden roles and rationales included, as Markdown
+to read (md) or one JSON record per line (jsonl). Events below --min-salience (50)
+are left out. --verify-views compares the hash of what each actor saw with the views
+that --record-views kept, --reconstruct-views with the views rebuilt from the rules,
+and --strict-verify fails if a kept view contradicts its own hash. story diff compares
+a run with a fork of it. Both keep an index in <db>.ageidx, which may be deleted;
+story, inspect, fork and replay never change a save file.
 
 run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
 resume seats every actor as before, except those named by --actor. Tokens are not
@@ -74,7 +86,7 @@ type command func(args []string, in io.Reader, out, errOut io.Writer) error
 // run executes one command: 0 is success, 1 a failure, 2 a usage error.
 func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	commands := map[string]command{
-		"run": runCmd, "resume": resumeCmd, "replay": replayCmd, "fork": forkCmd, "inspect": inspectCmd,
+		"run": runCmd, "resume": resumeCmd, "replay": replayCmd, "fork": forkCmd, "inspect": inspectCmd, "story": storyCmd,
 	}
 	if len(args) == 0 || commands[args[0]] == nil {
 		if len(args) > 0 && slices.Contains([]string{"help", "-h", "-help", "--help"}, args[0]) {
@@ -115,23 +127,30 @@ func redact(message string) string {
 
 // parse reads flags placed before or after the one positional argument.
 func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
-	fs.SetOutput(io.Discard)
-	var pos []string
-	for {
-		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
-			return "", err
-		} else if err != nil {
-			return "", usagef("%s", redact(err.Error()))
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		pos, args = append(pos, fs.Arg(0)), fs.Args()[1:]
+	pos, err := parseAll(fs, args)
+	if err != nil {
+		return "", err
 	}
 	if len(pos) != 1 {
 		return "", usagef("want exactly one %s, got %d arguments", what, len(pos))
 	}
 	return pos[0], nil
+}
+
+// parseAll reads flags placed anywhere, and returns the other arguments.
+func parseAll(fs *flag.FlagSet, args []string) (pos []string, err error) {
+	fs.SetOutput(io.Discard)
+	for {
+		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+			return nil, err
+		} else if err != nil {
+			return nil, usagef("%s", redact(err.Error()))
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos, args = append(pos, fs.Arg(0)), fs.Args()[1:]
+	}
 }
 
 func given(fs *flag.FlagSet, name string) (found bool) {
@@ -413,10 +432,6 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	return play(e, seats, db, net, in, out, errOut)
 }
 
-func openForReading(db string) (*store.SQLite, error) {
-	return store.OpenSQLite(db, store.SQLiteOptions{ReadOnly: true})
-}
-
 func replayCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	verify := fs.Bool("verify", false, "")
@@ -428,7 +443,7 @@ func replayCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 	if !*verify {
 		return usagef("replay needs --verify")
 	}
-	b, err := openForReading(db)
+	b, err := store.OpenReadOnly(db)
 	if err != nil {
 		return err
 	}
@@ -479,7 +494,7 @@ func inspectCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	b, err := openForReading(db)
+	b, err := store.OpenReadOnly(db)
 	if err != nil {
 		return err
 	}

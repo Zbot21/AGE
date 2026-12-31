@@ -181,6 +181,9 @@ func TestMixedTransportMatch(t *testing.T) {
 			t.Errorf("no input %q in %v", want, kinds)
 		}
 	}
+	// The referee's control has no view, and the bot looked before or after p1 chose.
+	wantViews(t, viewsOf(t, db, "--reconstruct-views", "--strict-verify"), "verified_reconstructed", "p1", "p2", "ref")
+	wantViews(t, viewsOf(t, db, "--verify-views"), "verified_recorded", "p1", "p2", "ref")
 	stored(t, db, func(b *store.SQLite) {
 		if views, err := b.ActorViews(0, 1000); err != nil || len(views) < 10 {
 			t.Errorf("%d views, %v", len(views), err)
@@ -213,6 +216,9 @@ func TestTwoModelsOverStreamableHTTP(t *testing.T) {
 			models[r.ActorID+" "+r.ModelID] = true
 		}
 	}
+	// No views were recorded.
+	wantViews(t, viewsOf(t, db, "--reconstruct-views"), "verified_reconstructed", "p1", "p2")
+	wantViews(t, viewsOf(t, db, "--verify-views"), "unverifiable", "p1", "p2")
 	if len(models) != 2 || !models["p1 m1"] || !models["p2 m2"] {
 		t.Errorf("played by %v", models)
 	}
@@ -293,6 +299,7 @@ func TestResumeOverTheNetwork(t *testing.T) {
 	playOut(t, playtest.Connect(t, playtest.Streamable(p.find(`MCP at (\S+)`), token), false), "r")
 	wantText(t, p.wait(0), "ended: ")
 	age(t, 0, "", "replay", "--verify", db)
+	wantViews(t, viewsOf(t, db, "--reconstruct-views"), "verified_reconstructed", "p1", "p2", "ref")
 	i := slices.IndexFunc(logged(t, db), func(r store.InputRow) bool { return strings.HasPrefix(r.RequestID, "r") && r.ModelID == "m1" })
 	if i < 0 {
 		t.Error("the resumed actor lost its model")
@@ -333,6 +340,7 @@ func TestSpawnedActorOverTheNetwork(t *testing.T) {
 	wantText(t, p.wait(0), "ended: the successors know what happened here")
 	age(t, 0, "", "replay", "--verify", db)
 	age(t, 0, "", "replay", "--verify", db, "--from-checkpoint")
+	wantViews(t, viewsOf(t, db, "--reconstruct-views"), "verified_reconstructed", "asher", "brin", "heir_2")
 	wantText(t, age(t, 0, "", "inspect", db), "asher: polity", "retired", "heir_2: successor", "driver token")
 }
 
