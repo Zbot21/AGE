@@ -157,7 +157,9 @@ type Engine struct {
 	promptVerbs map[string][]string
 
 	arrival   uint64
-	pending   []*input // actions, arrival order
+	pending   []*input            // actions, arrival order; see setPending
+	pendingBy map[string]*input   // the same by actor, who has one at most
+	requests  []abi.ActionRequest // the same as the gate sees them
 	byKey     map[reqKey]*input
 	controls  []*input // arrival order; consumed by the next step
 	connected []string // sorted
@@ -203,7 +205,7 @@ func newEngine(b store.Backend, opts Options) (*Engine, error) {
 	return &Engine{
 		opts: opts, backend: b, seed: meta.WorldSeed,
 		graph: store.NewWorldGraph(), hasher: store.NewWorldHasher(), promptVerbs: map[string][]string{},
-		byKey: map[reqKey]*input{}, cache: map[reqKey]Result{},
+		byKey: map[reqKey]*input{}, pendingBy: map[string]*input{}, cache: map[reqKey]Result{},
 		served: map[string][]servedView{}, waiters: map[reqKey][]chan Result{}, subs: map[*subscription]struct{}{},
 	}, nil
 }
@@ -271,6 +273,20 @@ func (e *Engine) setCartridge(c Cartridge) error {
 		e.kinds[k] = true
 	}
 	return nil
+}
+
+// setPending replaces the queue of pending actions.
+func (e *Engine) setPending(pending []*input) {
+	e.pending, e.pendingBy, e.requests = nil, make(map[string]*input, len(pending)), nil
+	for _, in := range pending {
+		e.addPending(in)
+	}
+}
+
+func (e *Engine) addPending(in *input) {
+	e.pending = append(e.pending, in)
+	e.pendingBy[in.row.ActorID] = in
+	e.requests = append(e.requests, in.request())
 }
 
 func (e *Engine) versionRow(from uint64) store.CartridgeVersion {

@@ -279,11 +279,11 @@ func (e *Engine) admit(kind string, req abi.ActionRequest) error {
 		return nil
 	}
 	if replaced != nil {
-		e.pending = slices.DeleteFunc(e.pending, func(p *input) bool { return p == replaced })
+		e.setPending(slices.DeleteFunc(e.pending, func(p *input) bool { return p == replaced }))
 		e.settle(replaced, Result{Status: store.StatusDropped, Code: "replaced", Step: e.nextStep()})
 	}
 	in := e.log(row, e.nextStep())
-	e.pending = append(e.pending, in)
+	e.addPending(in)
 	e.byKey[k] = in
 	e.decision = nil
 	return nil
@@ -311,11 +311,8 @@ func (e *Engine) checkAdmission(req *abi.ActionRequest) (replaced *input, rej *R
 	if !ok || !actor.Active || actor.Role != req.Role {
 		return reject("unknown_actor", "actor is not active in this run")
 	}
-	if i := slices.IndexFunc(e.pending, func(p *input) bool { return p.row.ActorID == req.ActorID }); i >= 0 {
-		if !e.manifest.ReplacePending {
-			return reject("action_already_pending", "an earlier action is still pending")
-		}
-		replaced = e.pending[i]
+	if replaced = e.pendingBy[req.ActorID]; replaced != nil && !e.manifest.ReplacePending {
+		return reject("action_already_pending", "an earlier action is still pending")
 	}
 	gate, err := e.gate()
 	if err != nil {
@@ -324,11 +321,11 @@ func (e *Engine) checkAdmission(req *abi.ActionRequest) (replaced *input, rej *R
 	if gate.Status == abi.GateEnded {
 		return reject("run_ended", "the run has ended")
 	}
-	i := slices.IndexFunc(gate.AwaitedActors, func(a abi.AwaitedActor) bool { return a.ActorID == req.ActorID })
-	if i < 0 {
+	prompt := awaited(&gate, req.ActorID)
+	if prompt == nil {
 		return reject("not_awaited", "it is not this actor's turn to act")
 	}
-	allowed := gate.AwaitedActors[i].AllowedVerbs
+	allowed := prompt.AllowedVerbs
 	if !slices.Contains(allowed, req.Verb) {
 		return reject("verb_not_allowed", "verb %q is not allowed now", req.Verb)
 	}
@@ -345,8 +342,8 @@ func (e *Engine) checkAdmission(req *abi.ActionRequest) (replaced *input, rej *R
 		return reject("future_basis", "basis_step %d has not happened yet", req.BasisStep)
 	}
 	if spec.StalenessPolicy != abi.StalenessRevalidate {
-		if prompt := e.promptStep(req.ActorID, allowed); req.BasisStep < prompt {
-			return reject("stale_basis", "basis_step %d is older than the current prompt at step %d", req.BasisStep, prompt)
+		if at := e.promptStep(req.ActorID, allowed); req.BasisStep < at {
+			return reject("stale_basis", "basis_step %d is older than the current prompt at step %d", req.BasisStep, at)
 		}
 	}
 	msg, err := e.checkArgs(spec, req, w)
@@ -364,6 +361,17 @@ func (e *Engine) checkAdmission(req *abi.ActionRequest) (replaced *input, rej *R
 		return reject("cannot_use", "verb %q cannot be used now", req.Verb)
 	}
 	return replaced, nil, nil
+}
+
+// awaited finds an actor in a gate decision, or returns nil. The list is new
+// after every admission, so one scan of it costs less than the gate that made it.
+func awaited(d *abi.GateDecision, actorID string) *abi.AwaitedActor {
+	for i := range d.AwaitedActors {
+		if d.AwaitedActors[i].ActorID == actorID {
+			return &d.AwaitedActors[i]
+		}
+	}
+	return nil
 }
 
 // scriptReject hides a cartridge crash from the caller and audits it.

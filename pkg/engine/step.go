@@ -64,7 +64,7 @@ func (e *Engine) gate() (abi.GateDecision, error) {
 			r := &in.row
 			controls[i] = abi.ControlInput{ControlID: r.RequestID, Kind: r.Verb, ActorID: r.ActorID, Payload: r.Args}
 		}
-		d, err := e.checkGate(e.committedWorld(), e.pending, controls)
+		d, err := e.checkGate(e.committedWorld(), e.requests, controls)
 		if err != nil {
 			return d, e.halt("CheckGate failed", err)
 		}
@@ -73,11 +73,8 @@ func (e *Engine) gate() (abi.GateDecision, error) {
 	return *e.decision, nil
 }
 
-func (e *Engine) checkGate(w *world, pending []*input, controls []abi.ControlInput) (abi.GateDecision, error) {
-	reqs := make([]abi.ActionRequest, len(pending))
-	for i, in := range pending {
-		reqs[i] = in.request()
-	}
+func (e *Engine) checkGate(w *world, pending []abi.ActionRequest, controls []abi.ControlInput) (abi.GateDecision, error) {
+	reqs := slices.Clip(pending)
 	return guard(func() (abi.GateDecision, error) { return e.cart.Runtime.CheckGate(w, reqs, controls) })
 }
 
@@ -528,14 +525,15 @@ func (r *run) finish() error {
 		settled[s.in] = true
 	}
 	var pending []*input
-	for _, in := range e.pending {
+	var requests []abi.ActionRequest
+	for i, in := range e.pending {
 		if !settled[in] {
-			pending = append(pending, in)
+			pending, requests = append(pending, in), append(requests, e.requests[i])
 		}
 	}
 	after := r.world()
 	after.step = r.next
-	gate, err := e.checkGate(after, pending, nil)
+	gate, err := e.checkGate(after, requests, nil)
 	if err != nil {
 		return e.halt("CheckGate failed", err)
 	}
@@ -575,7 +573,8 @@ func (r *run) finish() error {
 
 	awaitedBefore := e.promptVerbs
 	r.ov.Commit()
-	e.started, e.row, e.promptVerbs, e.pending = true, row, verbs, pending
+	e.started, e.row, e.promptVerbs = true, row, verbs
+	e.setPending(pending)
 	e.dirty, e.versions = append(e.dirty, r.logRows...), append(e.versions, r.versions...)
 	for _, s := range r.settled {
 		s.res.Time = r.time

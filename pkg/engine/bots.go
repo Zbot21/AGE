@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	"github.com/Zbot21/AGE/pkg/store"
@@ -36,11 +35,11 @@ func (e *Engine) RunBotIfAbsent(actorID, bot string) (res Result, called bool, e
 	if e.err != nil {
 		return res, false, e.err
 	}
-	// Asked for every bot of a round, so it looks for this one actor only.
+	if e.pendingBy[actorID] != nil {
+		return res, false, nil
+	}
 	gate, err := e.gate()
-	if err != nil || gate.Status != abi.GateWait ||
-		!slices.ContainsFunc(gate.AwaitedActors, func(a abi.AwaitedActor) bool { return a.ActorID == actorID }) ||
-		slices.ContainsFunc(e.pending, func(p *input) bool { return p.row.ActorID == actorID }) {
+	if err != nil || gate.Status != abi.GateWait || awaited(&gate, actorID) == nil {
 		return res, false, err
 	}
 	res, err = e.runBot(actorID, bot)
@@ -89,13 +88,9 @@ func (e *Engine) absent() ([]string, error) {
 	if err != nil || gate.Status != abi.GateWait {
 		return nil, err
 	}
-	acted := make(map[string]bool, len(e.pending))
-	for _, p := range e.pending {
-		acted[p.row.ActorID] = true
-	}
 	var out []string
 	for _, a := range gate.AwaitedActors {
-		if !acted[a.ActorID] {
+		if e.pendingBy[a.ActorID] == nil {
 			out = append(out, a.ActorID)
 		}
 	}

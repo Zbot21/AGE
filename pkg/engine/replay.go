@@ -91,7 +91,7 @@ func (e *Engine) restore(st *store.State, pending, conns []store.InputRow, arriv
 	for _, row := range pending {
 		in := &input{row: row}
 		if row.Kind == store.KindAction || row.Kind == store.KindBotAction {
-			e.pending = append(e.pending, in)
+			e.addPending(in)
 			e.byKey[reqKey{row.ActorID, row.RequestID}] = in
 		} else {
 			e.controls = append(e.controls, in)
