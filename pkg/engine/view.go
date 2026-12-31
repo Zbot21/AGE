@@ -75,10 +75,11 @@ func (e *Engine) Peek(actorID string) (abi.StateSnapshot, error) {
 }
 
 // Read gives f the committed world and the record of an actor, for read-only
-// queries of a transport. f sees the true world: what it passes on to the actor
-// must obey the actor's lens. It runs under the engine's lock, so it must not
-// call the engine, and must not keep or change anything it is given.
-func (e *Engine) Read(actorID string, f func(actor abi.ActorRecord, w abi.WorldReadOnly) error) error {
+// queries of a transport. view is Peek at that same moment. f sees the true world:
+// what it passes on to the actor must obey the actor's lens. It runs under the
+// engine's lock, so it must not call the engine, and must not keep or change
+// anything it is given.
+func (e *Engine) Read(actorID string, f func(actor abi.ActorRecord, w abi.WorldReadOnly, view func() (abi.StateSnapshot, error)) error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.flush(); err != nil {
@@ -89,7 +90,7 @@ func (e *Engine) Read(actorID string, f func(actor abi.ActorRecord, w abi.WorldR
 	if !ok {
 		return fmt.Errorf("engine: no actor %q", actorID)
 	}
-	return f(*actor, w)
+	return f(*actor, w, func() (abi.StateSnapshot, error) { return e.view(actorID) })
 }
 
 // VisibleEvents returns chronicle events of the given types that the actor may
@@ -105,22 +106,24 @@ func (e *Engine) VisibleEvents(actorID, role string, types []string, after uint6
 }
 
 // RecordRead logs a read-only query of an actor with a hash of its result, if
-// the run records views. It is no input: it neither runs a step nor enters
-// input_log.
-func (e *Engine) RecordRead(actorID, uri, query string, result []byte) error {
+// the run records views. step is when it happened. It is no input: it
+// neither runs a step nor enters input_log.
+func (e *Engine) RecordRead(actorID, uri, query string, step uint64, result []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.opts.RecordViews {
 		return nil
 	}
 	sum := sha256.Sum256(result)
-	e.reads = append(e.reads, store.ReadRow{Step: e.row.Step, ActorID: actorID, URI: uri, Query: query, ResultHash: sum[:]})
+	e.reads = append(e.reads, store.ReadRow{Step: step, ActorID: actorID, URI: uri, Query: query, ResultHash: sum[:]})
 	return e.flush()
 }
 
 // serve projects a view and remembers its hash. A view served again at the same
 // step replaces the earlier one, but in actor_views only until an action has
-// been based on that: the row must match the action's observed_view_hash.
+// been based on that: the row must match the action's observed_view_hash. There
+// is one row per step and actor, so a second action of the actor at that step,
+// based on a view that changed in between, has a hash without a row.
 func (e *Engine) serve(actorID string) (abi.StateSnapshot, error) {
 	v, err := e.view(actorID)
 	if err != nil {

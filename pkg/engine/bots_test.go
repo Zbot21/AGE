@@ -90,6 +90,11 @@ func TestRunBot(t *testing.T) {
 	if absent, err := e.Absent(); err != nil || !slices.Equal(absent, []string{"dm", "p1"}) {
 		t.Errorf("absent %v, %v", absent, err)
 	}
+	for _, who := range []string{"p2", "ghost"} { // has acted; is not awaited
+		if _, called, err := e.RunBotIfAbsent(who, "b"); err != nil || called {
+			t.Errorf("%s was asked: %t, %v", who, called, err)
+		}
+	}
 	if res, err := e.RunBot("p1", "b"); err != nil || res.Status != store.StatusPending {
 		t.Fatalf("%+v, %v", res, err)
 	}

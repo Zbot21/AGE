@@ -3,6 +3,7 @@ package transport_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,6 +215,7 @@ func TestBlockedCallsEnd(t *testing.T) {
 		r.refused(p1.Act("b", 0, "use_move", tackle()), "run_stopped")
 		r.want(p1.Act("a", 0, "use_move", tackle()), "pending") // what was logged stays known
 		r.refused(r.http("ref").Post("/v1/controls", args{"kind": "advance"}), "run_stopped")
+		r.refused(r.mcp("p2").Call("wait_for_turn", nil), "run_stopped")
 	case <-time.After(5 * time.Second):
 		t.Error("the call still blocks")
 	}
@@ -233,7 +235,7 @@ func TestEndIsKnownToAll(t *testing.T) {
 	c1 := args{"kind": "advance", "control_id": "c1"}
 	r.want(ref.Post("/v1/controls", c1), "pending")
 	r.want(ref.Post("/v1/controls", c1), "pending")
-	eve := r.mcp("eve")
+	eve, stream := r.mcp("eve"), r.http("eve").Events()
 	out := make(chan reply)
 	start := time.Now()
 	go func() { out <- eve.Call("wait_for_turn", args{"since_step": 0}) }()
@@ -243,6 +245,15 @@ func TestEndIsKnownToAll(t *testing.T) {
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("eve learned of the end after %s", took)
 	}
+	select {
+	case got := <-stream: // no wake: the step did not concern eve
+		if _, open := <-stream; got != "{}" || open {
+			t.Errorf("the stream of eve ends with %q, still open: %t", got, open)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the stream of eve did not end")
+	}
+	r.want(eve.Call("wait_for_turn", nil), "ended")
 
 	// A repeated control tells what became of it, also when its result came later
 	// and the run is over.
@@ -262,4 +273,58 @@ func TestEndIsKnownToAll(t *testing.T) {
 		t.Errorf("a new control: %s", got.Raw)
 	}
 	r.verify()
+	r.h.Close()
+	r.want(eve.Call("wait_for_turn", nil), "ended")
+}
+
+// broken crashes in the gate after the first step.
+const broken = `
+def g(world, pending, controls):
+    if world.time() >= 1:
+        fail("a secret crash")
+    return gate.run("x", 1, requests = pending) if pending or controls else gate.wait({"a": ["nod"]})
+cartridge(name = "broken", version = "1", check_gate = g, project_view = lambda ctx, w: lens.view(), verbs = [verb("nod", lambda ctx, w, args: None, roles = ["p"])])`
+
+// Whoever waits learns at once that the run crashed, whoever's call brought it
+// about, and is not told to ask again.
+func TestCrashIsKnownToAll(t *testing.T) {
+	for name, crash := range map[string]func(r *rig){
+		"an action": func(r *rig) { r.http("a").Act("1", 0, "nod", nil) },
+		"a control": func(r *rig) {
+			r.http("ref").Post("/v1/controls", args{"kind": "advance"})
+			r.h.Control("ref", abi.ControlInput{Kind: "advance"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := serve(t, setup{cart: inline(t, broken), actors: []abi.ActorRecord{{ActorID: "a", Role: "p"}, {ActorID: "eve", Role: "spectator"}, {ActorID: "ref", Role: "dm"}}})
+			eve := r.mcp("eve")
+			out := make(chan reply)
+			start := time.Now()
+			go func() { out <- eve.Call("wait_for_turn", args{"since_step": 9}) }()
+			time.Sleep(50 * time.Millisecond)
+			crash(r)
+			got := r.refused(<-out, "run_stopped")
+			if took := time.Since(start); took > 5*time.Second || !got.Failed || strings.Contains(got.Raw, "secret") {
+				t.Errorf("after %s: %s", took, got.Raw)
+			}
+			r.refused(eve.Call("wait_for_turn", args{"since_step": 0}), "run_stopped")
+			r.refused(eve.Call("wait_for_turn", nil), "run_stopped")
+			if _, ok := <-r.http("eve").Events(); ok {
+				t.Error("the event stream goes on")
+			}
+		})
+	}
+}
+
+// Actors who do not act through the host are refused.
+func TestNotRemote(t *testing.T) {
+	r := serve(t, setup{cart: duel(t), actors: trainers, bots: map[string]string{"p2": "greedy", "ref": ""}})
+	_, act := r.h.Act(t.Context(), "p2", host.Action{RequestID: "a", Verb: "use_move"})
+	_, wait := r.h.Wait(t.Context(), "p2", nil)
+	_, control := r.h.Control("ref", abi.ControlInput{Kind: "advance"})
+	for what, err := range map[string]error{"act": act, "wait": wait, "control": control} {
+		if known, ok := err.(*host.Error); !ok || known.Code != "unknown_actor" {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
 }

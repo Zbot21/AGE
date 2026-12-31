@@ -145,8 +145,11 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 // Close ends every call that still blocks.
 func (h *Host) Close() { h.stop() }
 
-// Done is closed by Close.
+// Done is closed by Close, and when Run fails.
 func (h *Host) Done() <-chan struct{} { return h.ctx.Done() }
+
+// Ended is closed when Run finds that the run has ended.
+func (h *Host) Ended() <-chan struct{} { return h.ended }
 
 func (h *Host) logf(format string, a ...any) {
 	h.logMu.Lock()
@@ -165,8 +168,17 @@ func (h *Host) Kick() {
 }
 
 // Run commits steps as the gate allows and plays the bots, until the run ends,
-// fails or ctx is done. Actions of remote actors only queue; this runs them.
+// fails or ctx is done. Actions of remote actors only queue; this runs them. A
+// failure ends every call that still blocks, as nothing will happen any more.
 func (h *Host) Run(ctx context.Context) (engine.StepReport, error) {
+	rep, err := h.run(ctx)
+	if err != nil && ctx.Err() == nil {
+		h.stop()
+	}
+	return rep, err
+}
+
+func (h *Host) run(ctx context.Context) (engine.StepReport, error) {
 	waited := ""
 	for {
 		if err := ctx.Err(); err != nil {
@@ -233,6 +245,14 @@ func (h *Host) playBots() (acted bool, vacant []string, err error) {
 }
 
 // ---- who is asking ----
+
+// remote returns what the host knows about an actor who acts through it.
+func (h *Host) remote(actorID string) (*remote, error) {
+	if r := h.remotes[actorID]; r != nil {
+		return r, nil
+	}
+	return nil, refuse(http.StatusForbidden, "unknown_actor", "actor does not act over the network")
+}
 
 type actorKey struct{}
 
@@ -304,6 +324,7 @@ func (h *Host) hide(err error) error {
 		return refuse(http.StatusBadRequest, "malformed_request", "%s", strings.TrimPrefix(err.Error(), engine.ErrMalformed.Error()+": "))
 	}
 	if h.e.Err() != nil {
+		h.Kick() // Run may not know yet
 		if !errors.Is(err, engine.ErrClosed) {
 			h.logf("%v", err)
 		}
@@ -366,9 +387,9 @@ type Action struct {
 // timeout. A retry with the same request_id submits nothing: it gets the
 // original outcome, or goes on waiting for it.
 func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, error) {
-	actor, ok := h.e.Actor(actorID)
-	if !ok {
-		return nil, refuse(http.StatusForbidden, "unknown_actor", "actor is not part of this run")
+	r, err := h.remote(actorID)
+	if err != nil {
+		return nil, err
 	}
 	if a.RequestID == "" {
 		return nil, refuse(http.StatusBadRequest, "malformed_request", "request_id is required")
@@ -381,7 +402,7 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 		if h.ctx.Err() != nil {
 			return nil, stopped()
 		}
-		verbs, err := h.e.Verbs(actor.Role)
+		verbs, err := h.e.Verbs(h.Role(actorID))
 		if err != nil {
 			return nil, h.hide(err)
 		}
@@ -394,7 +415,7 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 	}
 	// The engine fills in the role: it may have changed since.
 	results, err := h.e.Submit(abi.ActionRequest{RequestID: a.RequestID, BasisStep: a.BasisStep, ActorID: actorID,
-		Verb: a.Verb, Args: a.Args, Rationale: a.Rationale, ModelID: h.remotes[actorID].model})
+		Verb: a.Verb, Args: a.Args, Rationale: a.Rationale, ModelID: r.model})
 	if err != nil {
 		return nil, h.hide(err)
 	}
@@ -429,9 +450,14 @@ const (
 
 // Wait blocks until a step after since concerns the actor, by the engine's
 // scoped wake rules, or the action timeout passes. Steps that do not concern the
-// actor stay unmentioned. Without since it returns at once.
+// actor stay unmentioned. Without since it returns at once. A run that stopped
+// before its end refuses, so that nobody keeps asking.
 func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer, error) {
-	r, status := h.remotes[actorID], StatusReady
+	r, err := h.remote(actorID)
+	if err != nil {
+		return nil, err
+	}
+	status := StatusReady
 	from := h.e.Last().Step
 	if since != nil {
 		from = *since
@@ -458,6 +484,11 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 			}
 		}
 	}
+	if h.ctx.Err() != nil || h.e.Err() != nil {
+		if v, err := h.e.Peek(actorID); err != nil || v.Status != abi.GateEnded {
+			return nil, stopped()
+		}
+	}
 	a, err := h.answer(actorID, from, Answer{Status: status})
 	if err != nil {
 		return nil, err
@@ -474,6 +505,10 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 // Control submits a privileged control input for a DM and runs the step it
 // triggers. A repeated control_id gets the original outcome.
 func (h *Host) Control(actorID string, c abi.ControlInput) (*Answer, error) {
+	r, err := h.remote(actorID)
+	if err != nil {
+		return nil, err
+	}
 	if h.Role(actorID) != RoleDM {
 		return nil, refuse(http.StatusForbidden, "forbidden", "only a dm may send controls")
 	}
@@ -485,7 +520,7 @@ func (h *Host) Control(actorID string, c abi.ControlInput) (*Answer, error) {
 	}
 	c.ActorID = actorID
 	since := h.e.Last().Step
-	res, err := h.e.ControlAndRun(c, h.remotes[actorID].model)
+	res, err := h.e.ControlAndRun(c, r.model)
 	if errors.Is(err, engine.ErrEnded) {
 		return nil, refuse(http.StatusConflict, "run_ended", "the run has ended")
 	}
