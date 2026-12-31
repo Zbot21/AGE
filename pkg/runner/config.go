@@ -334,6 +334,10 @@ func applyDefaults(cfg *WorldConfig) {
 		if b.Kind == "openai-compat" && b.ToolMode == "" {
 			b.ToolMode = "native"
 		}
+		// Anthropic's own endpoint always needs a key; a proxy at base_url may not.
+		if b.Kind == "anthropic" && b.BaseURL == "" && b.APIKeyEnv == "" {
+			b.APIKeyEnv = "ANTHROPIC_API_KEY"
+		}
 		cfg.Backends[name] = b
 	}
 	for id, s := range cfg.Seats {
@@ -417,9 +421,6 @@ func validateSchema(cfg *WorldConfig) error {
 			return fmt.Errorf("backend %q: max_concurrent must be non-negative", name)
 		}
 		if !HasBackend(b.Kind) {
-			if b.Kind == "anthropic" || b.Kind == "harness:claude" {
-				return fmt.Errorf("backend %q (%s): not implemented yet (Milestone 5.5c)", name, b.Kind)
-			}
 			return fmt.Errorf("backend %q: unknown kind %q", name, b.Kind)
 		}
 		if b.Kind == "openai-compat" {
@@ -464,7 +465,7 @@ func validateSchema(cfg *WorldConfig) error {
 		if !ok {
 			return fmt.Errorf("%s: unknown backend %q", label, s.Backend)
 		}
-		if (b.Kind == "openai-compat" || b.Kind == "gemini" || b.Kind == "anthropic") && s.Model == "" {
+		if (b.Kind == "openai-compat" || b.Kind == "gemini" || b.Kind == "anthropic" || b.Kind == "harness:claude") && s.Model == "" {
 			return fmt.Errorf("%s: model is required for backend %q (%s)", label, s.Backend, b.Kind)
 		}
 		return nil
@@ -551,10 +552,10 @@ func ValidateBackends(ctx context.Context, cfg *WorldConfig, opts ValidateOption
 			return 0, 0, fmt.Errorf("backend %q: environment variable %s is not set", name, b.APIKeyEnv)
 		}
 		switch b.Kind {
-		case "harness:agy":
+		case "harness:agy", "harness:claude":
 			bin := b.Command
 			if bin == "" {
-				bin = "agy"
+				bin = strings.TrimPrefix(b.Kind, "harness:")
 			}
 			if _, err := exec.LookPath(bin); err != nil {
 				return 0, 0, fmt.Errorf("backend %q (%s): CLI binary %q not found on PATH: %w", name, b.Kind, bin, err)
@@ -570,7 +571,7 @@ func ValidateBackends(ctx context.Context, cfg *WorldConfig, opts ValidateOption
 				}
 				endpointsProbed++
 			}
-		case "gemini":
+		case "gemini", "anthropic":
 			if !opts.SkipProbe && b.BaseURL != "" {
 				if err := probeEndpoint(ctx, b.BaseURL, probeTimeout); err != nil {
 					return 0, 0, fmt.Errorf("backend %q: endpoint %s unreachable: %w", name, b.BaseURL, err)

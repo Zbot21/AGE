@@ -1173,8 +1173,12 @@ func (o *Orchestrator) executeSeatTurn(
 			}
 			transportRetries++
 			prevError = res.ErrorDetail
+			problem := nonEmpty(res.ErrorKind, "transport")
+			if detail := logDetail(res.ErrorDetail); detail != "" {
+				problem += ": " + detail
+			}
 			if transportRetries > maxRetries {
-				o.logf("seat %s at step %d exhausted transport retries (%s)", rs.actorID, basisStep, res.ErrorKind)
+				o.logf("seat %s at step %d exhausted transport retries (%s)", rs.actorID, basisStep, problem)
 				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "transport"))
 				return 0
 			}
@@ -1183,7 +1187,7 @@ func (o *Orchestrator) executeSeatTurn(
 				shift := min(transportRetries-1, 6)
 				waitFor = min(250*time.Millisecond<<shift, cap)
 			}
-			o.logf("seat %s at step %d: retrying in %s after %s (attempt %d/%d)", rs.actorID, basisStep, waitFor, nonEmpty(res.ErrorKind, "transport"), transportRetries, maxRetries)
+			o.logf("seat %s at step %d: retrying in %s after %s (attempt %d/%d)", rs.actorID, basisStep, waitFor, problem, transportRetries, maxRetries)
 			if !retryWait(ctx, transportRetries, waitFor, cap) {
 				return 0
 			}
@@ -1196,6 +1200,10 @@ func (o *Orchestrator) executeSeatTurn(
 				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "validation"))
 				return 0
 			}
+		case OutcomeFailed:
+			o.logf("seat %s at step %d failed (%s: %s); a retry would fail the same way", rs.actorID, basisStep, nonEmpty(res.ErrorKind, "error"), logDetail(res.ErrorDetail))
+			o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "error"))
+			return 0
 		default:
 			o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "error"))
 			return 0
@@ -1209,12 +1217,18 @@ func (o *Orchestrator) recordTurnTelemetry(rs resolvedSeat, step uint64, request
 	if len(calls) == 0 && (res.Outcome != "" && res.Outcome != OutcomeCanceled && res.Outcome != OutcomeEnded) {
 		calls = []CallMetrics{{ErrorKind: res.ErrorKind}}
 	}
+	// A price listed under the full model_id (e.g. "harness:claude/<model>") wins
+	// over the bare model's: a harness may cache on other terms than the API.
+	priced := rs.model
+	if _, ok := o.cfg.Pricing[rs.canonicalID]; ok {
+		priced = rs.canonicalID
+	}
 	for _, c := range calls {
 		var cost *int64
 		if c.UsageKnown {
 			cost = EstimateCostMicroUSD(
 				o.cfg.Pricing,
-				rs.model,
+				priced,
 				c.RespondingModel,
 				c.PromptTokens,
 				c.CachedTokens,
@@ -1245,6 +1259,15 @@ func (o *Orchestrator) recordTurnTelemetry(rs resolvedSeat, step uint64, request
 			o.logf("seat %s: record telemetry failed: %v", rs.actorID, err)
 		}
 	}
+}
+
+// logDetail fits an error detail, which may be a whole HTTP body, on a log line.
+func logDetail(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if clamped := ClampNotebook(s, 300); clamped != s {
+		return clamped + "..."
+	}
+	return s
 }
 
 func nonEmpty(a, b string) string {

@@ -1,5 +1,5 @@
 // Package api implements pure-Go (net/http only, zero CGO) direct LLM API
-// runners for AGE Phase 1.5: openai-compat (native + json_fallback) and native gemini.
+// runners for AGE Phase 1.5: openai-compat (native + json_fallback) native gemini, and native anthropic.
 package api
 
 import (
@@ -28,6 +28,7 @@ const (
 func init() {
 	runner.RegisterBackend("openai-compat", NewOpenAICompat)
 	runner.RegisterBackend("gemini", NewGemini)
+	runner.RegisterBackend("anthropic", NewAnthropic)
 }
 
 type actionExecResult struct {

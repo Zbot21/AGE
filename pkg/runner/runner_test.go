@@ -165,20 +165,23 @@ seats:
 		t.Fatalf("expected abi.ErrFloat for float in config, got: %v", err)
 	}
 
-	// 3. Milestone 5.5c backends rejected with clear message when unregistered.
-	for _, kind := range []string{"anthropic", "harness:claude"} {
-		yaml55c := fmt.Sprintf(`
+	// 3. Unknown backend kinds, and seats that do not say which model plays, are rejected.
+	for backend, want := range map[string]string{
+		"kind: carrier-pigeon":   "unknown kind",
+		"kind: anthropic":        "model is required",
+		`kind: "harness:claude"`: "model is required",
+	} {
+		world := fmt.Sprintf(`
 version: 1
 cartridge: ./cart
 seed: 1
 backends:
-  c:
-    kind: %s
+  c: { %s }
 seats:
-  p1: { role: player, backend: c, model: claude-sonnet-4-6 }
-`, kind)
-		if _, err := runner.ParseConfig([]byte(yaml55c), baseDir); err == nil || !strings.Contains(err.Error(), "not implemented yet (Milestone 5.5c)") {
-			t.Fatalf("kind %s: expected 5.5c error, got: %v", kind, err)
+  p1: { role: player, backend: c }
+`, backend)
+		if _, err := runner.ParseConfig([]byte(world), baseDir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: expected error with %q, got: %v", backend, want, err)
 		}
 	}
 
@@ -1261,4 +1264,3 @@ on_failure:
 func writeFileHelper(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o600)
 }
-
