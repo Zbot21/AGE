@@ -29,6 +29,9 @@ def entity_of(world, actor_id):
 
 # ---- the referee ----
 
+def close(ctx, world, args):
+    return mut.delete(args["channel"])
+
 def enroll(ctx, world, args):
     return messages.join(world, entity_of(world, args["who"]), args["channel"], can_write = not args["hidden"], hidden_member = args["hidden"])
 
@@ -56,6 +59,7 @@ def dm(name, f, *params):
 REFEREE = [
     dm("enroll", enroll, param.string("who"), param.string("channel"), param.bool("hidden")),
     dm("kill", kill, param.string("who")),
+    dm("close", close, param.string("channel")),
     dm("lock", lock, param.string("channel"), param.bool("locked")),
     dm("begin", begin, param.string("name"), param.string("mode"), param.string("actors"), param.string("channels", required = False), param.string("verbs", required = False), param.int("deadline", required = False)),
 ]
@@ -64,7 +68,7 @@ def check_gate(world, pending, controls):
     edits = [r for r in pending if r.role == "dm"]
     if edits:
         return gate.run("dm", 0, requests = edits)
-    return messages.phase_gate(world, pending, controls, step_kind = "talk", referees = {"ref": ["enroll", "kill", "lock", "begin"]})
+    return messages.phase_gate(world, pending, controls, step_kind = "talk", referees = {"ref": ["enroll", "kill", "close", "lock", "begin"]})
 
 def project_view(ctx, world):
     return lens.view(entities = messages.project_channels(ctx.actor_id, ctx.role, world, **config.get("window", {})))

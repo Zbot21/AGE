@@ -57,9 +57,13 @@ func Drivers(b store.Backend) (map[string]string, error) {
 	return out, nil
 }
 
-// CheckBots reports a seat whose bot the cartridge does not have.
-func CheckBots(m abi.CartridgeManifest, seats []Seat) error {
-	for _, s := range seats {
+// CheckDrivers reports a seat whose bot the cartridge does not have, or whose
+// actor is seated already.
+func CheckDrivers(m abi.CartridgeManifest, seats []Seat) error {
+	for i, s := range seats {
+		if slices.ContainsFunc(seats[:i], func(o Seat) bool { return o.ActorID == s.ActorID }) {
+			return fmt.Errorf("actor %q is seated twice", s.ActorID)
+		}
 		if bot, ok := strings.CutPrefix(s.Driver, DriverBot); ok && !slices.Contains(m.Bots, bot) {
 			return fmt.Errorf("actor %q: the cartridge has no bot %q, only %q", s.ActorID, bot, m.Bots)
 		}
@@ -69,25 +73,30 @@ func CheckBots(m abi.CartridgeManifest, seats []Seat) error {
 
 // Connect checks every seat against the run and logs that its actor is present.
 func Connect(e *engine.Engine, seats []Seat) error {
-	if err := CheckBots(e.Manifest(), seats); err != nil {
+	if err := CheckSeats(e.Manifest(), e.Actors(), seats); err != nil {
 		return err
 	}
-	actors := e.Actors()
-	for i, s := range seats {
+	for _, s := range seats {
+		if err := connection(e, "connect", s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckSeats checks what CheckDrivers does, and that the actors exist with the
+// roles their seats give.
+func CheckSeats(m abi.CartridgeManifest, actors []abi.ActorRecord, seats []Seat) error {
+	if err := CheckDrivers(m, seats); err != nil {
+		return err
+	}
+	for _, s := range seats {
 		n := slices.IndexFunc(actors, func(a abi.ActorRecord) bool { return a.ActorID == s.ActorID })
 		if n < 0 {
 			return fmt.Errorf("the run has no actor %q", s.ActorID)
 		}
 		if actors[n].Role != s.Role {
 			return fmt.Errorf("actor %q has the role %q, not %q", s.ActorID, actors[n].Role, s.Role)
-		}
-		if slices.ContainsFunc(seats[:i], func(o Seat) bool { return o.ActorID == s.ActorID }) {
-			return fmt.Errorf("actor %q is seated twice", s.ActorID)
-		}
-	}
-	for _, s := range seats {
-		if err := connection(e, "connect", s); err != nil {
-			return err
 		}
 	}
 	return nil

@@ -104,7 +104,9 @@ type seatsFlag []cli.Seat
 func (s *seatsFlag) String() string { return "" }
 func (s *seatsFlag) Set(v string) error {
 	seat, err := cli.ParseSeat(v)
-	*s = append(*s, seat)
+	if err == nil {
+		*s = append(*s, seat)
+	}
 	return err
 }
 
@@ -139,7 +141,7 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 	for i, s := range seats {
 		actors[i] = abi.ActorRecord{ActorID: s.ActorID, Role: s.Role}
 	}
-	if err := cli.CheckBots(cart.Runtime.Manifest(), seats); err != nil {
+	if err := cli.CheckDrivers(cart.Runtime.Manifest(), seats); err != nil {
 		return err
 	}
 
@@ -153,7 +155,7 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 		b = store.NewMem(meta)
 	} else {
 		if *db == "" {
-			*db = cart.Runtime.Manifest().Name + "-" + strconv.FormatUint(*seed, 10) + ".sqlite"
+			*db = filepath.Base(cart.Runtime.Manifest().Name) + "-" + strconv.FormatUint(*seed, 10) + ".sqlite"
 		}
 		if err := os.MkdirAll(filepath.Dir(*db), 0o755); err != nil {
 			return err
@@ -181,6 +183,9 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 // play connects the seats, runs the engine and reports how it stopped.
 func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Writer) (err error) {
 	defer func() { err = errors.Join(err, e.Close()) }()
+	if err := cli.CheckSeats(e.Manifest(), e.Actors(), seats); err != nil {
+		return err
+	}
 	if len(seats) > 0 { // nobody connects to a run that has ended
 		v, err := e.View(seats[0].ActorID)
 		if err != nil {
@@ -264,19 +269,39 @@ func resumeCmd(args []string, in io.Reader, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
+	// seated adds the actors not named by --actor, where they sat before.
+	seated := func(actors []abi.ActorRecord) []cli.Seat {
+		all := slices.Clone([]cli.Seat(seats))
+		for _, a := range actors {
+			named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
+			if d := drivers[a.ActorID]; d != "" && a.Active && !named {
+				all = append(all, cli.Seat{ActorID: a.ActorID, Role: a.Role, Driver: d})
+			}
+		}
+		return all
+	}
+	if upgrade != nil { // the upgrade is written at once, so find mistakes before it
+		actors, err := b.Actors()
+		if err != nil {
+			return err
+		}
+		m := upgrade.Runtime.Manifest()
+		if m.MigrateHook == "" {
+			err = cli.CheckSeats(m, actors, seated(actors))
+		} else { // on_migrate may still change who plays
+			err = cli.CheckDrivers(m, seated(actors))
+		}
+		if err != nil {
+			return err
+		}
+	}
 	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint})
 	if err != nil {
 		return err
 	}
-	for _, a := range e.Actors() {
-		named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
-		if d := drivers[a.ActorID]; d != "" && a.Active && !named {
-			seats = append(seats, cli.Seat{ActorID: a.ActorID, Role: a.Role, Driver: d})
-		}
-	}
 	last := e.Last()
 	fmt.Fprintf(out, "resumed at step %d, time %d\n", last.Step, last.Time)
-	return play(e, seats, db, in, out)
+	return play(e, seated(e.Actors()), db, in, out)
 }
 
 func openForReading(db string) (*store.SQLite, error) {
@@ -305,8 +330,10 @@ func replayCmd(args []string, _ io.Reader, out io.Writer) (err error) {
 		if err != nil {
 			return err
 		}
-		before := max(last.Step, 1) - 1
-		opts.FromCheckpoint = &before
+		if last.Step > 0 {
+			before := last.Step - 1
+			opts.FromCheckpoint = &before
+		}
 	}
 	rep, err := engine.Verify(b, starlark.Load, opts)
 	if err != nil {
@@ -327,6 +354,9 @@ func forkCmd(args []string, _ io.Reader, out io.Writer) error {
 	}
 	if !given(fs, "step") || *to == "" {
 		return usagef("fork needs --step and --out")
+	}
+	if err := os.MkdirAll(filepath.Dir(*to), 0o755); err != nil {
+		return err
 	}
 	if err := engine.ForkSQLite(db, *step, *to, *note, store.SQLiteOptions{}); err != nil {
 		return err

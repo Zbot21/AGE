@@ -319,7 +319,9 @@ func (r *Runtime) CallBot(name string, in abi.BotInput) (abi.ActionRequest, erro
 	if !ok {
 		return abi.ActionRequest{}, fmt.Errorf("bot %q returned %s, want action(...)", name, v.Type())
 	}
-	return *a, nil // the engine fills in who acts
+	out := *a // the engine fills in who acts
+	out.Args = abi.CloneMap(a.Args)
+	return out, nil
 }
 
 // DefaultAction returns nil when the cartridge has no default for the actor.
@@ -335,7 +337,9 @@ func (r *Runtime) DefaultAction(actorID, role string, w abi.WorldReadOnly) (*abi
 	if !ok {
 		return nil, fmt.Errorf("default_action returned %s, want action(...) or None", v.Type())
 	}
-	return a, nil // the engine takes the verb and the args and fills in the rest
+	out := *a // the engine fills in who acts
+	out.Args = abi.CloneMap(a.Args)
+	return &out, nil
 }
 
 // ResolveConflicts arrives with a later milestone.
