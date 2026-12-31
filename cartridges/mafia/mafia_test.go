@@ -138,6 +138,26 @@ func (m *match) pass(actor string) {
 	m.run(m.request(actor, "pass", nil))
 }
 
+func (m *match) lounge(body string) abi.ActionRequest {
+	return m.request("", "post_message", obj{"channel_id": abi.Str(lounge), "body": abi.Str(body)})
+}
+
+// dead gives the lounge to the dead: each says its text, or passes without one.
+func (m *match) dead(texts orders) {
+	m.t.Helper()
+	m.want(deadTalk)
+	var reqs []abi.ActionRequest
+	for _, a := range m.awaited() {
+		r := m.request(a, "pass", nil)
+		if texts[a] != "" {
+			r = m.lounge(texts[a])
+			r.ActorID = a
+		}
+		reqs = append(reqs, r)
+	}
+	m.run(reqs...)
+}
+
 // hush lets everybody pass until a discussion is over.
 func (m *match) hush(phase string) {
 	m.t.Helper()
@@ -159,7 +179,7 @@ func (m *match) target(actor, verb, target string) abi.ActionRequest {
 func (m *match) vote(ballots orders) {
 	m.t.Helper()
 	if m.phase() == deadTalk {
-		m.hush(deadTalk)
+		m.dead(nil)
 	}
 	if m.phase() == dayTalk {
 		m.hush(dayTalk)

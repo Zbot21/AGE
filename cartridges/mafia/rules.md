@@ -36,8 +36,9 @@ matches the detective gets every answer the wrong way round without knowing it.
    `mafia_kill`, `mafia_frame`, `doctor_protect` or `detective_investigate`.
    In the morning all learn who was killed, or that nobody was. The detective gets the
    answer even if killed that night. A doctor who saved somebody is told so.
-5. `dead_react`: the dead may leave one message in `chan:dead_lounge`. The living only
-   see that the phase takes place. Some matches do without it.
+5. `dead_react`: the dead may leave one message in `chan:dead_lounge`, all at the same
+   time and without a second try. The living only see that the phase takes place. Some
+   matches do without it.
 
 The dead no longer talk to the living, vote or act. They go on reading the town square.
 In most matches they see everybody's role, while the living are not told what the dead were.

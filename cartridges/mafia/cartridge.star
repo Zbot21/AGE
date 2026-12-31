@@ -8,7 +8,7 @@
 # same number of both, whatever happened in it.
 
 load("@age/messages.star", "messages")
-load("board.star", "CONFIG", "DAY_VOTE", "NIGHT_ACTIONS", "PHASES", "TALKS")
+load("board.star", "CONFIG", "DAY_TALK", "DAY_VOTE", "NIGHT_ACTIONS", "NIGHT_TALK", "PHASES")
 load("bots/heuristic.star", "heuristic")
 load("day.star", "can_vote", "cast_vote", "tally_votes")
 load("flow.star", "arbitrate", "check_gate", "default_action", "next_phase", "pass_the_floor")
@@ -55,7 +55,7 @@ cartridge(
     bots = {"heuristic": heuristic},
     on_step_end = [
         # Each sees what the ones before it have changed.
-        hook("pass_the_floor", pass_the_floor, step_kinds = TALKS),
+        hook("pass_the_floor", pass_the_floor, step_kinds = [DAY_TALK, NIGHT_TALK]),
         hook("tally_votes", tally_votes, step_kinds = [DAY_VOTE]),
         hook("resolve_night", resolve_night, step_kinds = [NIGHT_ACTIONS]),
         hook("next_phase", next_phase, step_kinds = PHASES),

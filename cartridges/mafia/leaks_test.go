@@ -166,6 +166,45 @@ func TestNightWatch(t *testing.T) {
 	}
 }
 
+// TestTheDeadCannotSignal: the dead know the roles. Whatever they do in the
+// lounge, the living see the next day begin at the same step and event id.
+func TestTheDeadCannotSignal(t *testing.T) {
+	var want string
+	for name, texts := range map[string]orders{"silence": nil, "talk": {"p6": "p1!", "p7": "p2!"}, "refused": {"p6": strings.Repeat("x", 801), "p7": "p2!"}, "nobody is there": nil} {
+		m := start(t, nil)
+		m.out("p7")
+		m.night(orders{"p1": "p6", "p3": "p3", "p4": "p1"})
+		m.want(deadTalk)
+		if name == "nobody is there" {
+			m.force()
+		} else {
+			var reqs []abi.ActionRequest
+			for _, a := range []string{"p6", "p7"} {
+				r := m.request("", "pass", nil)
+				if texts[a] != "" {
+					r = m.lounge(texts[a])
+				}
+				r.ActorID = a
+				reqs = append(reqs, r)
+			}
+			res := m.try(reqs...)
+			if refused := res[0].Status == store.StatusRejected; refused != (name == "refused") {
+				t.Errorf("%s: %+v", name, res)
+			}
+		}
+		m.want(dayTalk)
+		m.post("p1", town, "good morning")
+		got := jsonOf(m.chronicle("p5"))
+		if want == "" {
+			want = got
+		}
+		if got != want {
+			t.Errorf("%s:\n%s\nwant\n%s", name, got, want)
+		}
+		m.verify()
+	}
+}
+
 // TestBetrayalIsHidden: a mafioso voted out by a friend looks like anybody else.
 func TestBetrayalIsHidden(t *testing.T) {
 	shape := func(victim string, ballots orders) (out []string) {
@@ -208,7 +247,7 @@ func TestLenses(t *testing.T) {
 		m.vote(nil)
 		m.post("p1", den, "DEN-TALK")
 		m.night(orders{"p1": "p6", "p2": "p5", "p3": "p7", "p4": "p5"})
-		m.post("p6", lounge, "LOUNGE-TALK")
+		m.dead(orders{"p6": "LOUNGE-TALK"})
 
 		// Actor to the players it sees more of than everybody does.
 		dead := map[string][]string{"p6": card}
@@ -264,7 +303,7 @@ func TestLenses(t *testing.T) {
 			}
 
 			all := jsonOf(v) + jsonOf(m.chronicle(actor))
-			for _, secret := range []string{"SECRET", "insane", "poisoned", "night_intent", "investigation_audit", "framed", "sanity"} {
+			for _, secret := range []string{"SECRET", "insane", "poisoned", "night_intent", "investigation_audit", "framed", "sanity", "msg_"} {
 				if strings.Contains(all, secret) {
 					t.Errorf("%s can find %q in %s", actor, secret, all)
 				}
@@ -362,10 +401,12 @@ func TestLoungeArchive(t *testing.T) {
 	said := 0
 	patient := []string{"p7", "p4"}
 	for round := range 5 {
+		texts := orders{}
 		for _, a := range m.awaited() {
 			said++
-			m.post(a, lounge, fmt.Sprintf("message %d", said))
+			texts[a] = fmt.Sprintf("message %d", said)
 		}
+		m.dead(texts)
 		if _, err := read(t, h, "p5", lounge); err == nil {
 			t.Fatal("the living read the lounge")
 		}
@@ -429,9 +470,19 @@ func TestWakes(t *testing.T) {
 	m.night(orders{"p1": "p6", "p3": "p3", "p4": "p1"})
 	m.want(deadTalk)
 	woken()
-	m.post("p6", lounge, "oh")
-	if got := woken(); !slices.Equal(got, []string{"p6"}) {
-		t.Errorf("the lounge wakes %v", got)
+	last := m.lounge("oh")
+	last.ActorID = "p6"
+	if _, err := m.e.Submit(last); err != nil {
+		t.Fatal(err)
+	}
+	m.idle()
+	m.want(deadTalk)
+	if got := woken(); len(got) != 0 {
+		t.Errorf("one of the dead wakes %v", got)
+	}
+	m.pass("p7") // the living are only woken when it is their turn again
+	if got := woken(); !slices.Equal(got, []string{"p1", "p6", "p7"}) {
+		t.Errorf("the morning wakes %v", got)
 	}
 }
 

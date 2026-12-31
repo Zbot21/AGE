@@ -13,12 +13,28 @@ def check_gate(world, pending, controls):
     outcome = world.get_entity(CONFIG).get("outcome")
     if outcome:
         return gate.ended(outcome)
-    if world.get_entity(PHASE).get("name") == NIGHT_TALK and not speakers_left(world):
+    phase = world.get_entity(PHASE)
+    if phase.get("name") == DEAD_TALK:
+        return _last_words(world, phase, pending, controls)
+    if phase.get("name") == NIGHT_TALK and not speakers_left(world):
         # The mafia has no more to say. The steps it did not use still pass, and
         # look like the others, so that nobody can tell from their number.
         return gate.run(NIGHT_TALK, 0)
-    # A referee has no verbs, but may force a step.
-    return messages.phase_gate(world, pending, controls, referees = {a.actor_id: [] for a in world.actors() if a.role == "dm" and a.active})
+    return messages.phase_gate(world, pending, controls, referees = _referees(world))
+
+def _referees(world):
+    """A referee has no verbs, but may force a step."""
+    return {a.actor_id: [] for a in world.actors() if a.role == "dm" and a.active}
+
+def _last_words(world, phase, pending, controls):
+    """All the dead act in one step, each once. They know the roles, so they must not
+    be able to count out a message to the living, not even in steps with refused posts."""
+    dead = phase.get("active_actor_ids")
+    awaited = dict(_referees(world), **{a: TALK_VERBS for a in dead})
+    ready = [r for r in pending if r.actor_id in dead]
+    if len(ready) < len(dead) and not [c for c in controls if c.kind in ("force_advance_step", "advance")]:
+        return gate.wait(awaited)
+    return gate.run(DEAD_TALK, 0, requests = ready, awaited = awaited)
 
 def arbitrate(ctx, world, requests):
     """By actor, so that the order of events does not show who was quickest."""
@@ -82,7 +98,12 @@ def next_phase(ctx, world):
             return None
         use_up_ids(ctx, rules.get("night_start_event_id") + steps + 1)
         return begin(ctx, world, NIGHT_ACTIONS, round)
-    if name in TALKS and speakers_left(world):
+    if name == DEAD_TALK:
+        # After the night's ids came the change of phase, and then one for each of the dead.
+        base = rules.get("night_start_event_id") + rules.get("fixed_night_event_id_budget") + 1
+        use_up_ids(ctx, base + len(phase.get("active_actor_ids")) + 1)
+        return begin(ctx, world, DAY_TALK, round + 1)
+    if name == DAY_TALK and speakers_left(world):
         return None
     if name == DAY_TALK:
         return begin(ctx, world, DAY_VOTE, round)
