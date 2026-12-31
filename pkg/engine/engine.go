@@ -489,7 +489,10 @@ func (e *Engine) Await(ctx context.Context, actorID, requestID string) (Result, 
 // changes whether the gate awaits the actor or with which verbs. With events
 // set, a step that emits an event visible to the actor wakes it too. Any other
 // step stays silent, so an actor learns nothing from the timing of steps that
-// do not concern it. A slow reader sees only the latest Wake.
+// do not concern it. That includes a step which advances time while the actor
+// stays awaited with the same verbs: a match_prompt action based on an older
+// step is then refused as stale_basis, and the actor should look again.
+// A slow reader sees only the latest Wake.
 func (e *Engine) Subscribe(actorID string, events bool) (<-chan Wake, func()) {
 	s := &subscription{actorID, events, make(chan Wake, 1)}
 	e.mu.Lock()
