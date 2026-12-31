@@ -4,7 +4,7 @@ A headless, deterministic engine for multi-agent, asymmetric and zero-player
 simulations. Pure Go, no CGO. This is Milestone 5 of spec v0.3.1 (with the v0.3.2
 hooks, the messages library and the story records from its Tab 2): the core engine,
 the Starlark cartridge runtime, the `age` command, two example cartridges, play over
-MCP and HTTP, and steps in which everybody acts at once.
+MCP and HTTP, steps in which everybody acts at once, and tools that look back at a run.
 
 - `pkg/abi`: typed values (no floats), the canonical binary codec, and the `Runtime` interface a cartridge implements
 - `pkg/store`: in-memory world graph with a copy-on-write overlay, the `AGE_MERKLE16_V1` state hash, and SQLite or in-memory save files
@@ -15,6 +15,8 @@ MCP and HTTP, and steps in which everybody acts at once.
 - `pkg/transport/mcp`: compiles a cartridge's verbs into MCP tools and an actor's lens into resources
 - `pkg/transport/http`: the same run as a JSON API with server-sent events
 - `pkg/transport/host`: what those two share: who is calling, the action contract, and the loop that runs steps
+- `pkg/archive`: reads a save file, live or crashed, without changing it: past states, timelines, causes, what actors saw
+- `pkg/story`: writes a run down as Markdown or JSON lines, and compares a run with its fork
 - `cmd/age`: the command line
 - `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
 - `cartridges/scarred_world`: two polities use up a deposit; 200 years later a successor joins over the network
@@ -40,6 +42,8 @@ go build ./cmd/age
 ./age replay --verify match.sqlite [--from-checkpoint]
 ./age fork match.sqlite --step 5 --out other.sqlite --note "what if"
 ./age inspect match.sqlite
+./age story export match.sqlite --include-rationales --out match.md
+./age story diff match.sqlite other.sqlite
 ```
 
 People at one terminal take turns; each is shown only their own actor's view, and
@@ -110,6 +114,59 @@ saved in `actor_views`, compressed with zstd, and reads of the chronicle and of 
 in `actor_resource_reads`. There is one view per step and actor: if an actor acts twice
 at the same step and its view changed in between, only the first view is saved. An actor
 that acts right after a resume without looking first has no hash. No player sees any of it, and it does not change the run.
+
+## Looking back at a run
+
+```sh
+./age story export match.sqlite --format jsonl --min-salience 0 --reconstruct-views > match.jsonl
+./age story diff match.sqlite other.sqlite
+```
+
+`age story export` tells what happened: who played and with which model, the events of
+`--min-salience` (50) or more with what triggered and caused them, and every action with
+its outcome. It is written for the operator and shows hidden roles and private events.
+`--include-rationales` and `--include-channels` add why actors said they acted, and the
+messages of `@age/messages.star` with who really sent them. `--from` and `--to` select steps.
+`jsonl` gives one record per line (`AGE_STORY_V1_JSONL`), told apart by `record_type`.
+
+`age story diff` lines up a run and its fork by time and kind of step, however many steps
+each took. It names what was changed, a model or the rules, and shows the first five steps
+after the fork and those with an event of `--min-salience`.
+
+Two flags check what each actor had seen when it acted:
+
+| | `--verify-views` compares with the views that `--record-views` kept | `--reconstruct-views` rebuilds the world and applies the rules again |
+| :-- | :-- | :-- |
+| `verified_recorded` | the view kept has the hash in the log | |
+| `verified_reconstructed` | | a rebuilt view has it |
+| `not_reproduced` | | none has it; that is no proof of tampering |
+| `unverifiable` | nothing was kept, or there is no hash | no hash, or the run used another engine or Starlark version |
+| `mismatch` | a view that was kept contradicts its own hash | the same |
+
+`--strict-verify` exits with 1 if there is a `mismatch`, and only then.
+
+`inspect`, `story`, `fork` and `replay` open the save file read-only. A run that crashed
+keeps its last steps in a `-wal` file beside it. They are read from there, and neither
+file changes by a byte. SQLite may leave a `-shm` file, or an empty `-wal`, beside the save
+file. In a directory that cannot be written to, a temporary copy is read. The story commands keep an
+index in `<db>.ageidx`, which can be deleted at any time, or in memory if it cannot
+be written.
+
+Programs can use `pkg/archive` directly:
+
+```go
+r, err := archive.Open("match.sqlite", archive.Options{CacheBudgetBytes: 512 << 20})
+st, gate, err := r.StateAt(120)              // shared: change only a st.Clone()
+buckets, err := r.TimelineBuckets(0, 10_000, 200)
+graph, err := r.CausalSubgraph("ev_17", 3, 2) // depth of causes, of effects
+```
+
+A state is rebuilt from the nearest checkpoint or cached state, so in long runs
+`--checkpoint-every` sets how long a jump takes. A run saved with `--audit-mode off` is
+rebuilt by applying the rules again, which needs its engine and Starlark versions. Two
+limits: the log only has the step of a read, so one that fell between two actions of an
+actor in the same step is listed with the first; and when more than 256 inputs came before
+an action in its step, only the first and last 128 moments are tried to rebuild its view.
 
 ## Writing a cartridge
 
