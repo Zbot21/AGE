@@ -67,7 +67,7 @@ CREATE TABLE chronicle_events (
 CREATE INDEX chronicle_events_salience ON chronicle_events (salience DESC, step ASC);
 CREATE INDEX chronicle_events_step ON chronicle_events (step);
 CREATE TABLE chronicle_scopes (scope TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (scope, seq)) WITHOUT ROWID;
-` + observerSchema + auditSchema
+` + observerSchema + auditSchema + runnerSchema
 
 // observerSchema holds what --record-views writes, and an index for repeated
 // controls. It is also run on opening a save file made before they existed.
@@ -170,7 +170,7 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 		err = fmt.Errorf("store: save file uses hash version %q, this binary uses %q", m.HashVersion, HashVersion)
 	}
 	if err == nil && !opts.ReadOnly {
-		_, err = s.db.Exec(observerSchema + auditSchema)
+		_, err = s.db.Exec(observerSchema + auditSchema + runnerSchema)
 	}
 	if err == nil && !opts.ReadOnly {
 		err = s.loadFilter()

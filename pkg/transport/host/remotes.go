@@ -76,23 +76,57 @@ func (h *Host) roster(step uint64, actors []abi.ActorRecord, subscribe func(stri
 	}
 	for _, a := range actors {
 		r := h.remotes[a.ActorID]
-		if r != nil && !a.Active {
-			delete(h.remotes, a.ActorID)
-			if h.tokens[r.sum] == r {
-				delete(h.tokens, r.sum)
+		if !a.Active {
+			if r != nil {
+				delete(h.remotes, a.ActorID)
+				if h.tokens[r.sum] == r {
+					delete(h.tokens, r.sum)
+				}
+				close(r.lost)
+				h.retired = append(h.retired, r)
+				r = nil
 			}
-			close(r.lost)
-			h.retired = append(h.retired, r)
-			r = nil
+			if bot, dyn := h.dynamicBots[a.ActorID]; dyn {
+				delete(h.dynamicBots, a.ActorID)
+				delete(h.bots, a.ActorID)
+				h.retiredBots = append(h.retiredBots, retiredBot{actorID: a.ActorID, bot: bot})
+			}
+			if h.opts.OnRetire != nil {
+				h.retiredIDs = append(h.retiredIDs, a.ActorID)
+			}
+			continue
 		}
-		_, here := h.opts.Bots[a.ActorID]
+		_, here := h.bots[a.ActorID]
 		switch {
-		case r != nil || here || !a.Active:
+		case r != nil || here:
 		case h.stdio[a.ActorID].ActorID != "": // its client never left
 			r = h.newRemote(h.stdio[a.ActorID])
 			h.admit(r)
 			r.woken = step
 			go r.follow(subscribe(a.ActorID))
+		case h.opts.OnAssign != nil:
+			assign := h.opts.OnAssign(a)
+			switch assign.Kind {
+			case AssignBot:
+				h.bots[a.ActorID] = assign.Bot
+				h.dynamicBots[a.ActorID] = assign.Bot
+				h.assigned = append(h.assigned, AssignedSeat{Actor: a, Assignment: assign})
+			case AssignRemote, AssignExternal:
+				token := assign.Token
+				if token == "" {
+					token = rand.Text()
+				}
+				r = h.newRemote(Remote{ActorID: a.ActorID, Token: token, ModelID: assign.ModelID})
+				r.minted = true
+				r.attached.Store(false)
+				h.admit(r)
+				if assign.Kind == AssignExternal && h.opts.OnToken != nil {
+					h.spawned = append(h.spawned, Credential{a.ActorID, a.Role, token})
+				}
+				h.assigned = append(h.assigned, AssignedSeat{Actor: a, Assignment: assign, Token: token})
+				r.woken = step
+				go r.follow(subscribe(a.ActorID))
+			}
 		case h.opts.OnToken != nil:
 			token := rand.Text()
 			r = h.newRemote(Remote{ActorID: a.ActorID, Token: token})
@@ -105,22 +139,43 @@ func (h *Host) roster(step uint64, actors []abi.ActorRecord, subscribe func(stri
 		}
 	}
 	h.Kick()
+	h.notifyActivity()
 }
 
 // tellRoster tells the operator of new tokens, and the input log of actors that
 // lost theirs.
 func (h *Host) tellRoster() error {
 	h.mu.Lock()
-	spawned, retired := h.spawned, h.retired
-	h.spawned, h.retired = nil, nil
+	spawned, assigned, retired, retiredBots, retiredIDs := h.spawned, h.assigned, h.retired, h.retiredBots, h.retiredIDs
+	h.spawned, h.assigned, h.retired, h.retiredBots, h.retiredIDs = nil, nil, nil, nil, nil
 	h.mu.Unlock()
 	for _, r := range retired {
 		if err := h.detach(r); err != nil {
 			return err
 		}
 	}
+	for _, rb := range retiredBots {
+		if err := h.disconnectDynamicBot(rb.actorID, rb.bot); err != nil {
+			return err
+		}
+	}
+	if h.opts.OnRetire != nil {
+		for _, id := range retiredIDs {
+			h.opts.OnRetire(id)
+		}
+	}
 	for _, c := range spawned {
 		h.opts.OnToken(c)
+	}
+	for _, s := range assigned {
+		if s.Assignment.Kind == AssignBot {
+			if err := h.connectDynamicBot(s.Actor.ActorID, s.Assignment.Bot); err != nil {
+				return err
+			}
+		}
+		if h.opts.OnSeated != nil {
+			h.opts.OnSeated(s)
+		}
 	}
 	return nil
 }

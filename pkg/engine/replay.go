@@ -605,7 +605,10 @@ func Fork(src store.Backend, load Loader, step uint64, dst store.Backend) error 
 			return err
 		}
 	}
-	return dst.Write(&store.Commit{Changes: store.AllChanges(st.Graph), PromptVerbs: st.PromptVerbs})
+	if err := dst.Write(&store.Commit{Changes: store.AllChanges(st.Graph), PromptVerbs: st.PromptVerbs}); err != nil {
+		return err
+	}
+	return store.CopyRunnerTables(src, dst, step)
 }
 
 // ForkSQLite forks a save file into a new self-contained save file at out,

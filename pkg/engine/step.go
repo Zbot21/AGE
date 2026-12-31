@@ -631,6 +631,9 @@ func (r *run) commit() error {
 	e.dirty, e.versions = append(e.dirty, r.logRows...), append(e.versions, r.versions...)
 	for _, s := range r.settled {
 		s.res.Time = r.time
+		if s.res.Status == store.StatusCommitted || s.res.Status == store.StatusFizzled {
+			e.lastActionStep[s.in.row.ActorID] = r.next
+		}
 		e.settle(s.in, s.res)
 	}
 	if !r.keepControls {

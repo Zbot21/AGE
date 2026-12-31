@@ -6,6 +6,7 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	go.starlark.net v0.0.0-20261221180255-43101ead1d42
+	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )
 

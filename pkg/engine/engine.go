@@ -174,10 +174,11 @@ type Engine struct {
 	views  []store.ViewRow         // to write with the next commit or flush, one per step and actor
 	reads  []store.ReadRow         // likewise
 
-	waiters map[reqKey][]chan Result
-	settled []reqKey // awaited requests settled but not yet durable
-	subs    map[*subscription]struct{}
-	roster  map[*RosterFunc]struct{} // see WatchActors
+	waiters        map[reqKey][]chan Result
+	settled        []reqKey // awaited requests settled but not yet durable
+	subs           map[*subscription]struct{}
+	roster         map[*RosterFunc]struct{} // see WatchActors
+	lastActionStep map[string]uint64        // observer-only RAM tracking of last settled action step per actor
 
 	err    error // non-nil once halted or closed
 	broken bool  // persistence failed: RAM may be ahead of the save file
@@ -205,7 +206,7 @@ func newEngine(b store.Backend, opts Options) (*Engine, error) {
 		graph: store.NewWorldGraph(), hasher: store.NewWorldHasher(), promptVerbs: map[string][]string{},
 		byKey: map[reqKey]*input{}, pendingBy: map[string]*input{}, cache: map[reqKey]Result{},
 		served: map[string][]servedView{}, waiters: map[reqKey][]chan Result{}, subs: map[*subscription]struct{}{},
-		roster: map[*RosterFunc]struct{}{},
+		roster: map[*RosterFunc]struct{}{}, lastActionStep: map[string]uint64{},
 	}, nil
 }
 
