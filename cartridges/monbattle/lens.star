@@ -53,7 +53,8 @@ def view_active(ctx, view):
             return view.get_entity(r.to_id)
 
 def moves(ctx, view):
-    return view_active(ctx, view).get("moves")
+    me = view_active(ctx, view)
+    return [m for m in me.get("moves") if not (m == "shell_guard" and me.get("guard"))]
 
 def bench(ctx, view):
     out = view_active(ctx, view).id

@@ -56,10 +56,10 @@ def can_move(ctx, world):
 def use_move(ctx, world, args):
     foe = foe_of(world, ctx.actor_id)
     user = active(world, ctx.actor_id)
-    result = perform(ctx, args["move"], user, active(world, foe), foe)
-    if type(result) != "list":
-        return result
-    return [evt.public("used_move", {"trainer": ctx.actor_id, "monster": user.id, "move": args["move"]})] + result
+    return [
+        evt.public("used_move", {"trainer": ctx.actor_id, "monster": user.id, "move": args["move"]}),
+        perform(ctx, args["move"], user, active(world, foe), foe),
+    ]
 
 def switch_monster(ctx, world, args):
     trainer, old, new = trainer_id(ctx.actor_id), active(world, ctx.actor_id), world.get_entity(args["monster"])

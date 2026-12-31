@@ -466,10 +466,7 @@ func (p *entitiesV) Unpack(v starlark.Value) error {
 		if !ok {
 			return fmt.Errorf("got %s, want entity", v.Type())
 		}
-		c := *e // a snapshot must not share storage with the world
-		c.Tags = append([]string{}, e.Tags...)
-		c.Props = abi.CloneMap(e.Props)
-		*p = append(*p, c)
+		*p = append(*p, *e) // ProjectView copies what this shares with the world
 	}
 	return err
 }
@@ -484,9 +481,7 @@ func (p *relationsV) Unpack(v starlark.Value) error {
 		if !ok {
 			return fmt.Errorf("got %s, want relation", v.Type())
 		}
-		c := *rel
-		c.Meta = abi.CloneMap(rel.Meta)
-		*p = append(*p, c)
+		*p = append(*p, *rel)
 	}
 	return err
 }

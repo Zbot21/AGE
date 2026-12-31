@@ -19,8 +19,6 @@ def strike(ctx, user, target, foe, power, burns = False):
     return out
 
 def shell_guard(ctx, user, target, foe):
-    if user.get("guard"):
-        return reject("the guard is already up")
     raised = ctx.next_event_id()
     return [
         mut.set_prop(user, "guard", True),

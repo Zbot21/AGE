@@ -214,6 +214,11 @@ func TestShellGuardIgnoresReplacementStep(t *testing.T) {
 	if !m.prop("mon_3", "guard").Bool {
 		t.Fatal("the replacement step brought the guard down")
 	}
+	for _, a := range m.view("p2").Affordances {
+		if slices.Contains(a.DynamicEnums["move"], "shell_guard") {
+			t.Error("shell_guard is offered while the guard is up")
+		}
+	}
 	m.turn("tackle", "tackle") // time 2
 	if !m.prop("mon_3", "guard").Bool {
 		t.Fatal("the guard fell one turn early")
@@ -251,6 +256,27 @@ func TestBurnAndStormClampAtZero(t *testing.T) {
 		t.Fatalf("burn and storm took %v hp, want 7 and the last 2", hits)
 	}
 	if rep, err := m.e.Step(); err != nil || rep.Status != abi.GateEnded || rep.EndReason != "p2" {
+		t.Fatalf("match stopped with %+v, %v", rep, err)
+	}
+	m.verify()
+}
+
+// Both active monsters burn out at once: first both trainers must replace
+// theirs, then nobody is left and the match is a draw.
+func TestDoubleFaintAndDraw(t *testing.T) {
+	dying := abi.List(mon("tidefin", 1, true), mon("tidefin", 1, true))
+	m := start(t, 1, obj{"teams": abi.Map(obj{"p1": dying, "p2": dying})})
+	m.turn("shell_guard", "shell_guard")
+	first := m.act("p1", "switch_monster", "mon_2")
+	if res := m.run("pending", first); res[0].Status != "pending" || m.e.Last().Step != 1 {
+		t.Fatalf("one replacement of two: %+v", res)
+	}
+	m.run("committed", m.act("p2", "switch_monster", "mon_4"))
+	if row := m.e.Last(); row.Step != 2 || row.Time != 1 || m.prop("mon_2", "hp").Int64 != 1 {
+		t.Fatalf("after both replacements: %+v", row)
+	}
+	m.turn("shell_guard", "shell_guard")
+	if rep, err := m.e.Step(); err != nil || rep.Status != abi.GateEnded || rep.EndReason != "draw" {
 		t.Fatalf("match stopped with %+v, %v", rep, err)
 	}
 	m.verify()
@@ -329,7 +355,16 @@ func TestFogOfWar(t *testing.T) {
 				note(r)
 			}
 		}
-		note(m.view("p1"))
+		v := m.view("p1")
+		note(v)
+		if len(v.Entities) != 6 || len(v.Relations) != 4 {
+			t.Fatalf("p1 sees %d entities and %d relations", len(v.Entities), len(v.Relations))
+		}
+		for _, id := range []string{"mon_3", "mon_4"} {
+			if e := find(v, id); e != nil && (len(e.Props) != 4 || e.Props["hp_pct"].Int64%25 != 0) {
+				t.Fatalf("p1 sees the enemy monster as %+v", e)
+			}
+		}
 	}
 
 	mine, theirs, all := m.chronicle("p1"), m.chronicle("p2"), m.chronicle("ref")

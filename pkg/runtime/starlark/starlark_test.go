@@ -525,6 +525,53 @@ cartridge(name="t", version="1", check_gate=g, project_view=v, arbitrate=order, 
 	}
 }
 
+// The read-only lists handed to scripts may be returned and stored as they are.
+func TestReadOnlyListsRoundTrip(t *testing.T) {
+	c := loadSrc(t, basics+`
+def f(ctx, world):
+    return mut.set_prop("e", "copy", world.get_entity("e").tags)
+cartridge(name="t", version="1", check_gate=_gate, project_view=_view, arbitrate=lambda ctx, world, requests: requests[::-1], hooks=[hook("f", f)])`)
+	w := newWorld(t, abi.Mutation{Op: "create", EntityID: "e", Kind: "k", Tag: "x"})
+	out, err := c.Runtime.CallHook("f", abi.ExecInput{World: w})
+	if err != nil || !out.Mutations[0].Value.Equal(abi.List(abi.Str("x"))) {
+		t.Errorf("got %+v, %v", out, err)
+	}
+	reqs := []abi.ActionRequest{action("a", "1", "go", 0), action("b", "1", "go", 0)}
+	arb, err := c.Runtime.ArbitrateIntents(abi.ArbitrateInput{Requests: reqs, World: w})
+	if err != nil || len(arb.OrderedRequests) != 2 || arb.OrderedRequests[0].ActorID != "b" {
+		t.Errorf("got %+v, %v", arb, err)
+	}
+}
+
+// Editing a served snapshot changes neither the world nor any later snapshot.
+func TestSnapshotsAreCopies(t *testing.T) {
+	c := loadSrc(t, `
+FIXED = lens.entity("a", "k", {"x": 1}, tags = ["t"])
+def g(world, pending, controls):
+    return gate.wait({})
+def v(ctx, world):
+    return lens.view(entities = [FIXED, world.get_entity("e")], relations = world.out_edges("e", "self"))
+cartridge(name="t", version="1", check_gate=g, project_view=v)`)
+	w := newWorld(t, abi.Mutation{Op: "create", EntityID: "e", Kind: "k", Tag: "t", Value: abi.Map(obj{"x": abi.Int(1)})},
+		abi.Mutation{Op: "link", Relation: &abi.RelationDelta{FromID: "e", RelType: "self", ToID: "e", Meta: obj{"x": abi.Int(1)}}})
+	view := func() abi.StateSnapshot {
+		v, err := c.Runtime.ProjectView("p", "player", w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	want, _ := json.Marshal(view())
+	v := view()
+	for _, e := range v.Entities {
+		e.Tags[0], e.Props["x"] = "changed", abi.Int(9)
+	}
+	v.Relations[0].Meta["x"] = abi.Int(9)
+	if got, _ := json.Marshal(view()); string(got) != string(want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 // One loaded cartridge serves several runs at the same time.
 func TestSharedRuntime(t *testing.T) {
 	c, err := LoadDir("../../../cartridges/scale_grid", obj{"tiles": abi.Int(400), "foragers": abi.Int(20)})

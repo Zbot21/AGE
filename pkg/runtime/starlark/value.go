@@ -85,7 +85,7 @@ func toValueAt(v starlark.Value, depth int) (abi.Value, error) {
 	case *starlark.Dict:
 		m, err := toMapAt(v, depth)
 		return abi.Map(m), err
-	case *starlark.List, starlark.Tuple:
+	case *starlark.List, starlark.Tuple, *lazyList:
 		seq := v.(starlark.Indexable)
 		out := make([]abi.Value, seq.Len())
 		for i := range out {

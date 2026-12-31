@@ -39,4 +39,7 @@ An entity put in `lens.view` straight from the world is shown whole. Build one w
 
 `max_steps` (default 5 million) bounds every call, `init_max_steps` (1 billion) bounds
 `init` and `on_migrate`. A verb that runs out loses only its own action; a hook or
-gate that runs out halts the run. The bounds stop endless loops, not hostile code.
+gate that runs out halts the run. The bounds stop
+endless loops, not hostile code: work inside one builtin call is not counted, and text
+made from an absurdly deep value (millions of levels) can crash the process. Run only
+cartridges you trust.

@@ -197,7 +197,7 @@ func flatten(v starlark.Value, depth int, leaf func(starlark.Value) error) error
 	switch v := v.(type) {
 	case starlark.NoneType:
 		return nil
-	case *starlark.List, starlark.Tuple:
+	case *starlark.List, starlark.Tuple, *lazyList:
 		seq := v.(starlark.Indexable)
 		for i := range seq.Len() {
 			if err := flatten(seq.Index(i), depth+1, leaf); err != nil {
@@ -266,7 +266,30 @@ func (r *Runtime) ProjectView(actorID, role string, w abi.WorldReadOnly) (abi.St
 	if !ok {
 		return abi.StateSnapshot{}, fmt.Errorf("project_view returned %s, want lens.view(...)", v.Type())
 	}
-	return *view, nil
+	// The script may have built this view, or parts of it, when it was loaded.
+	out := *view
+	out.Entities = cloneAll(view.Entities, cloneEntity)
+	out.Relations = cloneAll(view.Relations, cloneRelation)
+	out.Actors = slices.Clone(view.Actors)
+	return out, nil
+}
+
+func cloneAll[T any](s []T, clone func(T) T) []T {
+	out := make([]T, len(s))
+	for i, v := range s {
+		out[i] = clone(v)
+	}
+	return out
+}
+
+func cloneEntity(e abi.Entity) abi.Entity {
+	e.Tags, e.Props = append([]string{}, e.Tags...), abi.CloneMap(e.Props)
+	return e
+}
+
+func cloneRelation(r abi.Relation) abi.Relation {
+	r.Meta = abi.CloneMap(r.Meta)
+	return r
 }
 
 // The rest of the ABI arrives with later milestones.
