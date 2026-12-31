@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
+	"github.com/Zbot21/AGE/pkg/engine"
 	"github.com/Zbot21/AGE/pkg/transport/host"
 )
 
@@ -139,7 +140,8 @@ func (a api) control(w http.ResponseWriter, r *http.Request) {
 
 // events streams the wakes of the actor: at each step that concerns it, and at
 // no other. The stream says nothing about steps that pass in silence, not even
-// by its timing, because heartbeats follow the clock alone.
+// by its timing, because heartbeats follow the clock alone. It closes after
+// telling that the run has ended, which everybody may know.
 func (a api) events(w http.ResponseWriter, r *http.Request) {
 	wakes, cancel := a.h.Subscribe(host.ActorOf(r.Context()))
 	defer cancel()
@@ -153,11 +155,24 @@ func (a api) events(w http.ResponseWriter, r *http.Request) {
 	}
 	beat := time.NewTicker(heartbeat)
 	defer beat.Stop()
+	wake := func(k engine.Wake) bool {
+		return say("event: wake\ndata: {\"step\":%d,\"time\":%d,\"awaited\":%t}\n\n", k.Step, k.Time, k.Awaited)
+	}
 	ok := say(": listening\n\n")
 	for ok {
 		select {
 		case k := <-wakes:
-			ok = say("event: wake\ndata: {\"step\":%d,\"time\":%d,\"awaited\":%t}\n\n", k.Step, k.Time, k.Awaited)
+			ok = wake(k)
+		case <-a.h.Ended():
+			select {
+			case k := <-wakes: // of the last step
+				ok = wake(k)
+			default:
+			}
+			if ok {
+				say("event: ended\ndata: {}\n\n")
+			}
+			return
 		case <-beat.C:
 			ok = say(": still here\n\n")
 		case <-r.Context().Done():

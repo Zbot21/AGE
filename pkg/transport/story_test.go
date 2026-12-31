@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Zbot21/AGE/internal/playtest"
@@ -336,6 +337,13 @@ func TestReadChannel(t *testing.T) {
 	}
 	if got := ann.Call("read_channel", args{"channel_id": "char_bob"}); got.Error != "not_found" {
 		t.Errorf("an entity that is no channel: %s", got.Raw)
+	}
+
+	if got := ann.Call("read_channel", args{"channel_id": "den", "after": 3}); got.Error != "malformed_request" {
+		t.Errorf("an argument that does not exist: %s", got.Raw)
+	}
+	if got := ann.Call("read_channel", args{"channel_id": "den", "actor_id": "ref"}); got.Failed || strings.Contains(got.Raw, "true_sender_id") {
+		t.Errorf("a claimed identity: %s", got.Raw)
 	}
 
 	// Reading is no input and no step, but it is on record.

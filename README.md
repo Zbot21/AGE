@@ -77,7 +77,7 @@ After `pending`, repeat the call or use `wait_for_turn(since_step)`.
 | :-- | :-- | :-- |
 | tool `<verb>` | `POST /v1/actions` `{request_id, basis_step, verb, args, rationale}` | act |
 | | `POST /v1/controls` `{control_id, kind}` | `force_advance_step` or `advance`, for a `dm` only |
-| tool `wait_for_turn` | `GET /v1/events` (SSE) | wait for a step that concerns the actor |
+| tool `wait_for_turn` | `GET /v1/events` (SSE) | wait for a step that concerns the actor; the stream closes with an `ended` event |
 | `age://view/state` | `GET /v1/view/state` | what the actor sees and may do |
 | `age://view/chronicle?since_seq=N` | `GET /v1/view/chronicle?since_seq=N` | what the actor saw happen |
 | `age://cartridge/rules` | `GET /v1/cartridge/rules` | `rules.md` of the cartridge |
@@ -90,7 +90,9 @@ For the story of a run, `input_log` notes with every action its `rationale` (whi
 `--require-rationale` insists on), the `model=` of its actor, and a hash of the view the
 actor had been served at `basis_step`. With `--record-views` those views themselves are
 saved in `actor_views`, compressed with zstd, and reads of the chronicle and of channels
-in `actor_resource_reads`. No player sees any of it, and it does not change the run.
+in `actor_resource_reads`. There is one view per step and actor: if an actor acts twice
+at the same step and its view changed in between, only the first view is saved. An actor
+that acts right after a resume without looking first has no hash. No player sees any of it, and it does not change the run.
 
 ## Writing a cartridge
 

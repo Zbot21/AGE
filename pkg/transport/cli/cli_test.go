@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -94,6 +95,39 @@ func TestTerminalTurns(t *testing.T) {
 	e, out, err := play("\npromote\n\n\nknock\n\n\nquit\n", p, dm)
 	if err != ErrQuit || !strings.Contains(out, "=== p (guard)") || !strings.Contains(out, "knocked  by=guard") || e.Err() != nil {
 		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A player who decides later does not keep the terminal from the others, and is
+// asked again.
+func TestAttendDecideLater(t *testing.T) {
+	p, dm := Seat{ActorID: "p", Role: "player", Driver: DriverCLI}, Seat{ActorID: "d", Role: "dm", Driver: DriverCLI}
+	e, _ := start(t, p, dm)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var out bytes.Buffer
+	err := Attend(ctx, e, []Seat{p, dm}, NewTerminal(strings.NewReader("\n\nknock\n\n\nend\n\n"), &out), func() {
+		for {
+			rep, err := e.Step()
+			if err != nil {
+				t.Error(err)
+			}
+			if err != nil || rep.Status == abi.GateEnded {
+				cancel()
+			}
+			if err != nil || !rep.Committed {
+				return
+			}
+		}
+	})
+	asked := ""
+	for _, line := range strings.Split(out.String(), "\n") {
+		if who, _, ok := strings.Cut(line, "> verb"); ok {
+			asked += who
+		}
+	}
+	if err != context.Canceled || asked != "pdppd" {
+		t.Errorf("%v, asked %s\n%s", err, asked, out.String())
 	}
 }
 

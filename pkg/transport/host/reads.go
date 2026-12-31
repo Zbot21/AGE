@@ -55,18 +55,18 @@ func (h *Host) Chronicle(actorID string, since uint64) ([]byte, error) {
 	if n := len(page.Events); n > 0 {
 		page.Next = page.Events[n-1].Seq
 	}
-	return h.logRead(actorID, URIChronicle, map[string]uint64{"since_seq": since}, page)
+	return h.logRead(actorID, URIChronicle, map[string]uint64{"since_seq": since}, h.e.Last().Step, page)
 }
 
 // logRead encodes the result of a query and records that the actor saw it.
-func (h *Host) logRead(actorID, uri string, query map[string]uint64, result any) ([]byte, error) {
+func (h *Host) logRead(actorID, uri string, query map[string]uint64, step uint64, result any) ([]byte, error) {
 	body, err := json.Marshal(result)
 	if err != nil {
 		return nil, h.hide(err)
 	}
 	q, err := json.Marshal(query)
 	if err == nil {
-		err = h.e.RecordRead(actorID, uri, string(q), body)
+		err = h.e.RecordRead(actorID, uri, string(q), step, body)
 	}
 	return body, h.hide(err)
 }
@@ -98,7 +98,7 @@ func (h *Host) HasChannels() (found bool) {
 		return true
 	}
 	for id := range h.remotes {
-		h.e.Read(id, func(_ abi.ActorRecord, w abi.WorldReadOnly) error {
+		h.e.Read(id, func(_ abi.ActorRecord, w abi.WorldReadOnly, _ func() (abi.StateSnapshot, error)) error {
 			found = len(w.EntitiesByKind(kindChannel)) > 0
 			return nil
 		})
@@ -148,22 +148,22 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 	limit = min(limit, maxMessages)
 	missing := refuse(http.StatusNotFound, "not_found", "there is no channel %q that you can read", channelID)
 
-	// The cartridge's own lens decides whether the actor knows of the channel.
-	view, err := h.e.Peek(actorID)
-	if err != nil {
-		return nil, h.hide(err)
-	}
-	if !slices.ContainsFunc(view.Entities, func(e abi.Entity) bool { return e.Kind == kindChannel && e.ID == channelID }) {
-		return nil, missing
-	}
-
-	page := channelPage{ChannelID: channelID, Messages: []message{}, Step: view.Step, Affordances: orEmpty(view.Affordances)}
+	page := channelPage{ChannelID: channelID, Messages: []message{}}
 	found := map[int64]message{}
 	var all, readable bool // the actor sees the truth; the actor may read here at all
 	var role string
 	var first, archived int64
 	start := int64(min(after, 1<<62)) + 1
-	err = h.e.Read(actorID, func(actor abi.ActorRecord, w abi.WorldReadOnly) error {
+	err := h.e.Read(actorID, func(actor abi.ActorRecord, w abi.WorldReadOnly, look func() (abi.StateSnapshot, error)) error {
+		view, err := look()
+		if err != nil {
+			return err
+		}
+		page.Step, page.Affordances = view.Step, orEmpty(view.Affordances)
+		// The cartridge's own lens decides whether the actor knows of the channel.
+		if !actor.Active || !slices.ContainsFunc(view.Entities, func(e abi.Entity) bool { return e.Kind == kindChannel && e.ID == channelID }) {
+			return missing
+		}
 		ch, ok := w.GetEntity(channelID)
 		if !ok || ch.Kind != kindChannel {
 			return missing
@@ -208,8 +208,8 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 		return nil, h.hide(err)
 	}
 
-	if start <= archived {
-		if err := h.archived(marksKey{actorID, role, channelID}, all, max(start, first), archived, int(limit), found); err != nil {
+	if from := max(start, first); from <= archived {
+		if err := h.archived(marksKey{actorID, role, channelID}, all, from, archived, int(limit), found); err != nil {
 			return nil, h.hide(err)
 		}
 	}
@@ -223,7 +223,7 @@ func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, 
 	for _, seq := range seqs[:min(uint64(len(seqs)), limit)] {
 		page.Messages, page.Next = append(page.Messages, found[seq]), seq
 	}
-	return h.logRead(actorID, URIChannel+url.PathEscape(channelID), map[string]uint64{"after_seq": after, "limit": limit}, page)
+	return h.logRead(actorID, URIChannel+url.PathEscape(channelID), map[string]uint64{"after_seq": after, "limit": limit}, page.Step, page)
 }
 
 func messageOf(p map[string]abi.Value, all bool) message {

@@ -311,6 +311,8 @@ func TestNetworkUsage(t *testing.T) {
 		{[]string{"--http", ":0", "--actor", "p1:player=token:same", "--actor", "p2:player=token:same"}, "have the same token"},
 		{append([]string{"--actor", "p1:player=token:"}, bot...), "a token is made of"},
 		{append([]string{"--actor", "p1:player=token:sec ret"}, bot...), "a token is made of"},
+		{append([]string{"--actor", `p1:player=token:x"sec ret\"sec ret`}, bot...), "for flag -actor: actor \"p1:player\": a token is made of"},
+		{append([]string{`---actor=p1:player=token:x" for sec ret`}, bot...), "bad flag syntax"},
 		{append([]string{"--actor", "p1:player=http:localhost:1"}, bot...), "token:<bearer_token>"},
 		{append([]string{"--actor", "p1:player=cli,model=x"}, bot...), "take a model"},
 		{append([]string{"--actor", "p1:player=mcp-stdio,model="}, bot...), "needs a name"},

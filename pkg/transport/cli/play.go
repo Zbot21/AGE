@@ -185,7 +185,8 @@ func current(e *engine.Engine, seats []Seat) []Seat {
 
 // Attend is Play for the people at the terminal while somebody else runs the
 // steps, the bots and the actors who are not here: submitted is called after
-// every choice. It returns when a person quits or ctx is done; to interrupt a
+// every choice. Whoever puts off a choice is asked again after everybody else at
+// the terminal has had a turn. It returns when a person quits or ctx is done; to interrupt a
 // question, also close the terminal's input.
 func Attend(ctx context.Context, e *engine.Engine, seats []Seat, term *Terminal, submitted func()) error {
 	seats = slices.DeleteFunc(slices.Clone(seats), func(s Seat) bool { return s.Driver != DriverCLI })
@@ -210,18 +211,24 @@ func Attend(ctx context.Context, e *engine.Engine, seats []Seat, term *Terminal,
 		}()
 	}
 	passed := map[string]bool{} // who has nothing to add to what they last saw
+	later := map[string]bool{}  // which players put off their choice
 	for ctx.Err() == nil {
 		absent, err := e.Absent()
 		if err != nil {
 			return err
 		}
-		next := -1
+		next, waiting := -1, false
 		for i, s := range current(e, seats) {
 			if passed[s.ActorID] && woken[i].Load() > term.shown[s.ActorID] {
 				delete(passed, s.ActorID)
+				delete(later, s.ActorID)
 			}
 			seats[i] = s
 			if !slices.Contains(absent, s.ActorID) || passed[s.ActorID] {
+				continue
+			}
+			if later[s.ActorID] {
+				waiting = true
 				continue
 			}
 			if s.Role != roleDM { // players before referees
@@ -231,6 +238,15 @@ func Attend(ctx context.Context, e *engine.Engine, seats []Seat, term *Terminal,
 			if next < 0 {
 				next = i
 			}
+		}
+		if next < 0 && waiting { // a new round, for referees too: no wake may ever come
+			clear(later)
+			for _, s := range seats {
+				if s.Role == roleDM {
+					delete(passed, s.ActorID)
+				}
+			}
+			continue
 		}
 		if next < 0 {
 			select {
@@ -246,6 +262,7 @@ func Attend(ctx context.Context, e *engine.Engine, seats []Seat, term *Terminal,
 		if s.Role == roleDM || term.stuck {
 			passed[s.ActorID] = true
 		}
+		later[s.ActorID] = term.later
 		submitted()
 	}
 	return ctx.Err()

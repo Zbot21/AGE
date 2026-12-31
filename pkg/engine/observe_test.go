@@ -92,7 +92,7 @@ func TestRecordedViewMatchesTheAction(t *testing.T) {
 	}
 
 	// A fork inherits what was seen up to its step.
-	if err := e.RecordRead("p1", "age://x", "{}", []byte("abc")); err != nil {
+	if err := e.RecordRead("p1", "age://x", "{}", e.Last().Step, []byte("abc")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.SubmitAndRun(act("p2", "1", "say", 0, props{"n": abi.Int(1)})); err != nil {

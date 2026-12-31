@@ -31,6 +31,7 @@ type Terminal struct {
 	seen    map[string]uint64 // last chronicle seq shown, by actor and role: a new role renumbers it
 	shown   map[string]uint64 // step of the view last shown, by actor
 	stuck   bool              // the last turn ended because there was nothing to choose from
+	later   bool              // the last turn ended with a player deciding later
 }
 
 // NewTerminal returns a terminal over a pair of streams.
@@ -58,6 +59,7 @@ func (t *Terminal) ask(prompt string) (string, error) {
 // turn shows an actor its view and lets the person choose. A player acts once; a
 // referee may act several times. An empty line ends the turn without a choice.
 func (t *Terminal) turn(e *engine.Engine, s Seat) error {
+	t.later = false
 	for {
 		view, err := e.View(s.ActorID)
 		if err != nil {
@@ -119,6 +121,7 @@ func (t *Terminal) choose(e *engine.Engine, s Seat, view abi.StateSnapshot) (aga
 		case err != nil:
 			return false, err
 		case line == "":
+			t.later = s.Role != roleDM
 			return false, nil
 		case line == "quit":
 			return false, ErrQuit

@@ -93,8 +93,18 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	return 1
 }
 
-// secret finds a bearer token where package flag quotes a bad --actor.
-var secret = regexp.MustCompile(`=token:[^"]*`)
+// secret finds a bearer token in an error of package flag: up to the end of the
+// value where that is quoted, or else to the end of the text.
+var secret = regexp.MustCompile(`(?s)^(invalid [a-z ]*value "(?:\\.|[^"\\])*?=token:)(?:\\.|[^"\\])*(" for )|=token:.*`)
+
+func redact(message string) string {
+	return secret.ReplaceAllStringFunc(message, func(found string) string {
+		if m := secret.FindStringSubmatch(found); m[1] != "" {
+			return m[1] + "..." + m[2]
+		}
+		return "=token:..."
+	})
+}
 
 // parse reads flags placed before or after the one positional argument.
 func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
@@ -104,7 +114,7 @@ func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
 		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 			return "", err
 		} else if err != nil {
-			return "", usagef("%s", secret.ReplaceAllString(err.Error(), "=token:..."))
+			return "", usagef("%s", redact(err.Error()))
 		}
 		if fs.NArg() == 0 {
 			break

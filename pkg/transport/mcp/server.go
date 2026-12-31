@@ -87,6 +87,8 @@ func New(h *host.Host, opts Options) (*Server, error) {
 			return nil, err
 		}
 		s.seats[id] = t
+	}
+	for _, t := range s.seats {
 		go t.follow()
 	}
 	return s, nil
@@ -264,6 +266,18 @@ func arguments(raw json.RawMessage, into map[string]any) (map[string]json.RawMes
 	return args, nil
 }
 
+// only is arguments for a tool that takes no others. What a client says about who
+// it is counts for nothing, as in act.
+func only(raw json.RawMessage, into map[string]any) error {
+	rest, err := arguments(raw, into)
+	for name := range rest {
+		if !slices.Contains(serverSet, name) {
+			return malformed("unknown argument %q", name)
+		}
+	}
+	return err
+}
+
 func (t *seat) act(verb abi.VerbSpec) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 		a, basis := host.Action{Verb: verb.Name, Args: map[string]abi.Value{}}, (*uint64)(nil)
@@ -291,7 +305,7 @@ func (t *seat) act(verb abi.VerbSpec) sdk.ToolHandler {
 
 func (t *seat) wait(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 	var since *uint64
-	if _, err := arguments(req.Params.Arguments, map[string]any{"since_step": &since}); err != nil {
+	if err := only(req.Params.Arguments, map[string]any{"since_step": &since}); err != nil {
 		return t.failed(err)
 	}
 	return t.answered(t.s.h.Wait(ctx, t.actor, since))
@@ -300,7 +314,7 @@ func (t *seat) wait(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToo
 func (t *seat) readChannel(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 	var id string
 	var after, limit *uint64
-	if _, err := arguments(req.Params.Arguments, map[string]any{"channel_id": &id, "after_seq": &after, "limit": &limit}); err != nil {
+	if err := only(req.Params.Arguments, map[string]any{"channel_id": &id, "after_seq": &after, "limit": &limit}); err != nil {
 		return t.failed(err)
 	}
 	body, err := t.s.h.Channel(t.actor, id, value(after), value(limit))
