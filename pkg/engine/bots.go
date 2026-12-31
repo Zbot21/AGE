@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	"github.com/Zbot21/AGE/pkg/store"
@@ -124,6 +125,13 @@ func (e *Engine) Actor(id string) (abi.ActorRecord, bool) {
 		return abi.ActorRecord{}, false
 	}
 	return *a, true
+}
+
+// Connected lists, sorted, the actors that are attached according to the input log.
+func (e *Engine) Connected() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.connected)
 }
 
 // Rules returns the rulebook of the cartridge in effect, or "".

@@ -307,7 +307,6 @@ func TestNetworkUsage(t *testing.T) {
 		{[]string{"--actor", "p1:player=mcp-stdio", "--actor", "p2:player=mcp-stdio"}, "only one actor can use mcp-stdio"},
 		{[]string{"--actor", "p1:player=mcp-stdio", "--actor", "p2:player=cli"}, "needs the standard input"},
 		{append([]string{"--actor", "p1:player=token:x"}, bot...), "neither --mcp-http nor --http"},
-		{append([]string{"--http", ":0", "--actor", "p1:player=cli"}, bot...), "need an actor with token"},
 		{[]string{"--http", ":0", "--actor", "p1:player=token:same", "--actor", "p2:player=token:same"}, "have the same token"},
 		{append([]string{"--actor", "p1:player=token:"}, bot...), "a token is made of"},
 		{append([]string{"--actor", "p1:player=token:sec ret"}, bot...), "a token is made of"},

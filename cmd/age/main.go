@@ -52,7 +52,8 @@ off makes fork replay the inputs from the checkpoint before the step.
 
 run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
 resume seats every actor as before, except those named by --actor. Tokens are not
-saved: an actor who played with one gets a new token, which resume prints.
+saved: an actor who played with one gets a new token, which resume prints. With
+--mcp-http or --http, so does an actor whom the rules spawn while the run goes on.
 `
 
 const defaultCheckpointEvery = 100
@@ -265,6 +266,11 @@ func play(e *engine.Engine, seats []cli.Seat, db string, net *network, in io.Rea
 		defer net.linger(human)
 	}
 	if e.Err() == nil && rep.Status != abi.GateEnded {
+		if net.host != nil {
+			for _, id := range net.host.Attached() {
+				seats = append(seats, cli.Seat{ActorID: id, Driver: cli.DriverToken})
+			}
+		}
 		if derr := cli.Disconnect(e, seats); derr != nil {
 			return errors.Join(err, derr)
 		}

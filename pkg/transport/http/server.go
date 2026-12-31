@@ -143,6 +143,11 @@ func (a api) control(w http.ResponseWriter, r *http.Request) {
 // by its timing, because heartbeats follow the clock alone. It closes after
 // telling that the run has ended, which everybody may know.
 func (a api) events(w http.ResponseWriter, r *http.Request) {
+	gone, err := a.h.Gone(host.ActorOf(r.Context()))
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	wakes, cancel := a.h.Subscribe(host.ActorOf(r.Context()))
 	defer cancel()
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -177,7 +182,7 @@ func (a api) events(w http.ResponseWriter, r *http.Request) {
 			ok = say(": still here\n\n")
 		case <-r.Context().Done():
 			return
-		case <-a.h.Done():
+		case <-gone: // the actor was retired, or the host closed
 			return
 		}
 	}

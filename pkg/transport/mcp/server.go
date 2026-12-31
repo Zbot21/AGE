@@ -42,21 +42,24 @@ type Options struct {
 
 // Server has one MCP server for each remote actor of a host.
 type Server struct {
-	h        *host.Host
-	opts     Options
-	channels bool // the cartridge has channels to read
-	seats    map[string]*seat
+	h    *host.Host
+	opts Options
 
 	mu    sync.Mutex
-	verbs map[string][]abi.VerbSpec // by role
-	tools map[string][]*sdk.Tool    // by role, without live choices
+	seats map[string]*seat // by actor, made when first needed
+
+	compiling sync.Mutex
+	verbs     map[string][]abi.VerbSpec // by role
+	tools     map[string][]*sdk.Tool    // by role, without live choices
 }
 
 // seat is the MCP server of one actor.
 type seat struct {
-	s     *Server
-	actor string
-	srv   *sdk.Server
+	s        *Server
+	actor    string
+	srv      *sdk.Server
+	gone     <-chan struct{} // closed when the actor loses its access
+	channels bool            // the cartridge has channels to read
 
 	mu   sync.Mutex
 	role string
@@ -66,32 +69,46 @@ type seat struct {
 // New compiles the tools of every actor of h. It fails if a verb of the
 // cartridge cannot be a tool.
 func New(h *host.Host, opts Options) (*Server, error) {
-	s := &Server{h: h, opts: opts, channels: h.HasChannels(), seats: map[string]*seat{},
-		verbs: map[string][]abi.VerbSpec{}, tools: map[string][]*sdk.Tool{}}
-	name, version := h.Name()
-	rules, _ := h.Rules()
+	s := &Server{h: h, opts: opts, seats: map[string]*seat{}, verbs: map[string][]abi.VerbSpec{}, tools: map[string][]*sdk.Tool{}}
 	for _, id := range h.Actors() {
-		t := &seat{s: s, actor: id, have: map[string]*sdk.Tool{}}
-		t.srv = sdk.NewServer(&sdk.Implementation{Name: "age-" + name, Version: version}, &sdk.ServerOptions{
-			Instructions: instructions,
-			PageSize:     10_000,
-			SetCacheable: func(_ context.Context, _ sdk.Request, c *sdk.Cacheable) { *c = private },
-		})
-		t.srv.AddTool(waitTool(), t.wait)
-		if s.channels {
-			t.srv.AddTool(channelTool(), t.readChannel)
-		}
-		t.resources(rules != "")
-		t.srv.AddReceivingMiddleware(t.intercept)
-		if err := t.sync(); err != nil {
+		if _, err := s.seat(id); err != nil {
 			return nil, err
 		}
-		s.seats[id] = t
-	}
-	for _, t := range s.seats {
-		go t.follow()
 	}
 	return s, nil
+}
+
+// seat returns the seat of an actor who has access now.
+func (s *Server) seat(actorID string) (*seat, error) {
+	gone, err := s.h.Gone(actorID)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.seats[actorID]; t != nil && t.gone == gone {
+		return t, nil
+	}
+	name, version := s.h.Name()
+	rules, _ := s.h.Rules()
+	t := &seat{s: s, actor: actorID, gone: gone, channels: s.h.HasChannels(), have: map[string]*sdk.Tool{}}
+	t.srv = sdk.NewServer(&sdk.Implementation{Name: "age-" + name, Version: version}, &sdk.ServerOptions{
+		Instructions: instructions,
+		PageSize:     10_000,
+		SetCacheable: func(_ context.Context, _ sdk.Request, c *sdk.Cacheable) { *c = private },
+	})
+	t.srv.AddTool(waitTool(), t.wait)
+	if t.channels {
+		t.srv.AddTool(channelTool(), t.readChannel)
+	}
+	t.resources(rules != "")
+	t.srv.AddReceivingMiddleware(t.intercept)
+	if err := t.sync(); err != nil {
+		return nil, err
+	}
+	s.seats[actorID] = t
+	go t.follow()
+	return t, nil
 }
 
 // private marks results that belong to one actor and to one moment.
@@ -101,21 +118,22 @@ var private = sdk.Cacheable{CacheScope: "private"}
 // sessions: every request stands for itself.
 func (s *Server) Handler() http.Handler {
 	return s.h.Authenticate(sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
-		if t := s.seats[host.ActorOf(r.Context())]; t != nil {
-			return t.srv
+		t, err := s.seat(host.ActorOf(r.Context()))
+		if err != nil {
+			return nil
 		}
-		return nil
+		return t.srv
 	}, &sdk.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, StreamKeepAlive: keepAlive, MaxRequestBodyBytes: maxBody}))
 }
 
 // ServeStdio serves one actor over a pair of streams until the client closes in
 // or ctx is done.
 func (s *Server) ServeStdio(ctx context.Context, actorID string, in io.ReadCloser, out io.WriteCloser) error {
-	t := s.seats[actorID]
-	if t == nil {
-		return fmt.Errorf("mcp: actor %q has no seat", actorID)
+	t, err := s.seat(actorID)
+	if err != nil {
+		return fmt.Errorf("mcp: actor %q: %w", actorID, err)
 	}
-	err := t.srv.Run(ctx, &sdk.IOTransport{Reader: in, Writer: out})
+	err = t.srv.Run(ctx, &sdk.IOTransport{Reader: in, Writer: out})
 	if errors.Is(err, io.EOF) || ctx.Err() != nil {
 		return nil
 	}
@@ -126,8 +144,8 @@ func (s *Server) ServeStdio(ctx context.Context, actorID string, in io.ReadClose
 
 // compiled returns the verbs of a role and their tools, always the same ones.
 func (s *Server) compiled(role string) ([]abi.VerbSpec, []*sdk.Tool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.compiling.Lock()
+	defer s.compiling.Unlock()
 	if tools, ok := s.tools[role]; ok {
 		return s.verbs[role], tools, nil
 	}
@@ -201,7 +219,12 @@ func (t *seat) follow() {
 		select {
 		case <-wakes:
 			t.sync() // the next request of the client reports an error
-		case <-t.s.h.Done():
+		case <-t.gone:
+			t.s.mu.Lock()
+			if t.s.seats[t.actor] == t {
+				delete(t.s.seats, t.actor)
+			}
+			t.s.mu.Unlock()
 			return
 		}
 	}
@@ -345,7 +368,7 @@ func (t *seat) resources(rules bool) {
 	}
 	t.srv.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: host.URIChronicle + "{?since_seq}", Name: "chronicle_since", MIMEType: asJSON,
 		Description: "The events you saw after your sequence number since_seq, oldest first."}, t.read)
-	if t.s.channels {
+	if t.channels {
 		t.srv.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: host.URIChannel + "{channel_id}{?after_seq,limit}", Name: "channel", MIMEType: asJSON,
 			Description: "Messages of a channel that you may read, after after_seq, oldest first, at most limit (50 by default, 200 at most)."}, t.read)
 	}
@@ -409,7 +432,7 @@ func (t *seat) read(_ context.Context, req *sdk.ReadResourceRequest) (*sdk.ReadR
 		}
 	case host.URIChannel:
 		after, limit := number("after_seq"), number("limit")
-		if !t.s.channels {
+		if !t.channels {
 			return nil, sdk.ResourceNotFoundError(req.Params.URI)
 		}
 		if ok {

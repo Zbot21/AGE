@@ -91,9 +91,6 @@ func (n *network) check(seats []cli.Seat) error {
 	if n.stdio != "" && terminal != "" {
 		return usagef("mcp-stdio of actor %s needs the standard input that actor %s uses as cli", n.stdio, terminal)
 	}
-	if len(tokens) == 0 && (n.mcpAddr != "" || n.httpAddr != "") {
-		return usagef("--mcp-http and --http need an actor with token:<bearer_token>")
-	}
 	return nil
 }
 
@@ -133,7 +130,11 @@ func (n *network) open(e *engine.Engine, seats []cli.Seat, errOut io.Writer) (er
 			opts.Bots[s.ActorID] = ""
 		}
 	}
-	if len(opts.Remotes) == 0 {
+	if len(n.listeners) > 0 {
+		opts.OnToken = func(c host.Credential) {
+			fmt.Fprintf(errOut, "token of %s, whom nobody plays yet (role %s): %s\n", c.ActorID, c.Role, c.Token)
+		}
+	} else if len(opts.Remotes) == 0 {
 		return nil
 	}
 	if n.host, err = host.New(e, opts); err != nil {

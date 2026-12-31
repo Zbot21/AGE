@@ -45,6 +45,9 @@ type chroniclePage struct {
 // Chronicle returns, as JSON, the events the actor saw after its own sequence
 // number since.
 func (h *Host) Chronicle(actorID string, since uint64) ([]byte, error) {
+	if _, err := h.remote(actorID); err != nil {
+		return nil, err
+	}
 	since = min(since, 1<<62)
 	evs, err := h.e.Chronicle(actorID, since, maxPage+1)
 	if err != nil {
@@ -97,8 +100,8 @@ func (h *Host) HasChannels() (found bool) {
 	if slices.Contains(m.EntityKinds, kindChannel) || slices.Contains(m.Hooks, hookDeliver) {
 		return true
 	}
-	for id := range h.remotes {
-		h.e.Read(id, func(_ abi.ActorRecord, w abi.WorldReadOnly, _ func() (abi.StateSnapshot, error)) error {
+	for _, a := range h.e.Actors() { // any will do
+		h.e.Read(a.ActorID, func(_ abi.ActorRecord, w abi.WorldReadOnly, _ func() (abi.StateSnapshot, error)) error {
 			found = len(w.EntitiesByKind(kindChannel)) > 0
 			return nil
 		})
@@ -142,6 +145,9 @@ type channelPage struct {
 // compacted ones from the actor's chronicle; which is which does not show. It
 // runs no step and logs no input. limit 0 means the default.
 func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, error) {
+	if _, err := h.remote(actorID); err != nil {
+		return nil, err
+	}
 	if limit == 0 {
 		limit = defaultMessages
 	}

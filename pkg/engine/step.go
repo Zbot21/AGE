@@ -624,7 +624,15 @@ func (r *run) commit() error {
 	e.buffer = append(e.buffer, c)
 
 	wakes := r.wakes(&gate, awaitedBefore, verbs)
-	observed := len(wakes) > 0 || len(e.settled) > 0
+	var actors []abi.ActorRecord
+	if len(e.roster) > 0 {
+		for _, ch := range changes {
+			if a, ok := ch.Rec.(*abi.ActorRecord); ok {
+				actors = append(actors, *a)
+			}
+		}
+	}
+	observed := len(wakes) > 0 || len(e.settled) > 0 || len(actors) > 0
 	if e.opts.FlushEvery <= 1 || observed || uint64(len(e.buffer)) >= uint64(e.opts.FlushEvery) {
 		if err := e.flush(); err != nil {
 			return err
@@ -638,6 +646,11 @@ func (r *run) commit() error {
 		default:
 		}
 		s.ch <- wake
+	}
+	if len(actors) > 0 {
+		for f := range e.roster {
+			(*f)(actors)
+		}
 	}
 	return nil
 }

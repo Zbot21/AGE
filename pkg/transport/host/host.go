@@ -45,6 +45,17 @@ type Options struct {
 	Remotes          []Remote          // who may come in
 	Bots             map[string]string // actor to the cartridge bot that plays it; "" if somebody else in this process does
 	Log              io.Writer         // diagnostics for the operator; may quote cartridge errors
+
+	// OnToken learns the bearer token made for an actor whom nobody plays: one
+	// that the rules spawned, or that was there without a driver. Without OnToken
+	// no tokens are made. Run calls it, before it runs another step.
+	OnToken func(Credential)
+}
+
+// Credential lets a client act for an actor over the network. The token is
+// secret: it goes to the operator and nowhere else, and is never saved.
+type Credential struct {
+	ActorID, Role, Token string
 }
 
 // Error is a refusal that never reached the input log. Its text is safe to show
@@ -67,27 +78,25 @@ func stopped() *Error {
 
 // Host serves one engine to its remote actors.
 type Host struct {
-	e       *engine.Engine
-	opts    Options
-	tokens  map[[sha256.Size]byte]string // actor by hash of the token
-	marks   marks
-	remotes map[string]*remote
-	kick    chan struct{} // something was submitted
-	ctx     context.Context
-	stop    context.CancelFunc
-	logMu   sync.Mutex
+	e     *engine.Engine
+	opts  Options
+	marks marks
+	kick  chan struct{} // something was submitted
+	ctx   context.Context
+	stop  context.CancelFunc
+	logMu sync.Mutex
 
 	ended   chan struct{} // closed when Run finds that the run has ended
 	endOnce sync.Once
-}
 
-// remote is what the host knows about one actor.
-type remote struct {
-	model string
-
-	mu     sync.Mutex
-	woken  uint64        // step of the last wake
-	change chan struct{} // closed at the next wake
+	// The engine changes these while it holds its own lock, so nobody may call it
+	// with this one held.
+	mu      sync.Mutex
+	tokens  map[[sha256.Size]byte]*remote // by hash of the token
+	remotes map[string]*remote            // who may act now
+	stdio   map[string]Remote             // whose client comes back with the actor
+	spawned []Credential                  // for OnToken
+	retired []*remote                     // to be logged as disconnected
 }
 
 // New prepares to serve e. Close releases it.
@@ -99,13 +108,18 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 		opts.Log = io.Discard
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]string{}, remotes: map[string]*remote{},
+	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]*remote{}, remotes: map[string]*remote{}, stdio: map[string]Remote{},
 		kick: make(chan struct{}, 1), ctx: ctx, stop: stop, ended: make(chan struct{})}
 	for _, r := range opts.Remotes {
 		sum := sha256.Sum256([]byte(r.Token))
-		if _, ok := e.Actor(r.ActorID); !ok {
+		a, ok := e.Actor(r.ActorID)
+		if !ok {
 			stop()
 			return nil, fmt.Errorf("the run has no actor %q", r.ActorID)
+		}
+		if !a.Active {
+			stop()
+			return nil, fmt.Errorf("actor %q has been retired", r.ActorID)
 		}
 		if h.remotes[r.ActorID] != nil {
 			stop()
@@ -114,31 +128,18 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 		if r.Token != "" {
 			if other, taken := h.tokens[sum]; taken {
 				stop()
-				return nil, fmt.Errorf("actors %q and %q have the same token", other, r.ActorID)
+				return nil, fmt.Errorf("actors %q and %q have the same token", other.actor, r.ActorID)
 			}
-			h.tokens[sum] = r.ActorID
+		} else {
+			h.stdio[r.ActorID] = r
 		}
-		// Whatever happened before now is news to somebody who just came.
-		h.remotes[r.ActorID] = &remote{model: r.ModelID, woken: e.Last().Step, change: make(chan struct{})}
+		h.admit(h.newRemote(r))
 	}
-	for id, r := range h.remotes {
-		wakes, cancel := e.Subscribe(id, true)
-		go func() {
-			defer cancel()
-			for {
-				select {
-				case w := <-wakes:
-					r.mu.Lock()
-					r.woken = w.Step
-					close(r.change)
-					r.change = make(chan struct{})
-					r.mu.Unlock()
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
+	for _, r := range h.remotes {
+		go r.follow(r.subscribe())
 	}
+	// From here on the engine may change who is remote.
+	context.AfterFunc(ctx, e.WatchActors(h.roster))
 	return h, nil
 }
 
@@ -184,6 +185,9 @@ func (h *Host) run(ctx context.Context) (engine.StepReport, error) {
 		if err := ctx.Err(); err != nil {
 			return engine.StepReport{}, err
 		}
+		if err := h.tellRoster(); err != nil {
+			return engine.StepReport{}, err
+		}
 		rep, err := h.e.Step()
 		if err == nil && rep.Status == abi.GateEnded {
 			h.endOnce.Do(func() { close(h.ended) })
@@ -224,7 +228,7 @@ func (h *Host) playBots() (acted bool, vacant []string, err error) {
 	for _, id := range absent {
 		bot, ok := h.opts.Bots[id]
 		if !ok {
-			if h.remotes[id] == nil {
+			if _, err := h.remote(id); err != nil {
 				vacant = append(vacant, id)
 			}
 			continue
@@ -248,10 +252,12 @@ func (h *Host) playBots() (acted bool, vacant []string, err error) {
 
 // remote returns what the host knows about an actor who acts through it.
 func (h *Host) remote(actorID string) (*remote, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if r := h.remotes[actorID]; r != nil {
 		return r, nil
 	}
-	return nil, refuse(http.StatusForbidden, "unknown_actor", "actor does not act over the network")
+	return nil, noAccess()
 }
 
 type actorKey struct{}
@@ -261,13 +267,23 @@ type actorKey struct{}
 func (h *Host) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		id, ok := h.tokens[sha256.Sum256([]byte(strings.TrimSpace(token)))]
-		if !strings.EqualFold(scheme, "Bearer") || !ok {
+		h.mu.Lock()
+		who := h.tokens[sha256.Sum256([]byte(strings.TrimSpace(token)))]
+		h.mu.Unlock()
+		if !strings.EqualFold(scheme, "Bearer") || who == nil {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			WriteJSON(w, http.StatusUnauthorized, refuse(0, "unauthorized", "a valid bearer token is required"))
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, id)))
+		if err := h.attach(who); err != nil {
+			known := h.hide(err).(*Error)
+			WriteJSON(w, known.HTTPStatus, known)
+			return
+		}
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), actorKey{}, who.actor))
+		defer cancel()
+		defer context.AfterFunc(who.ctx, func() { time.AfterFunc(farewell, cancel) })()
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -279,6 +295,8 @@ func ActorOf(ctx context.Context) string {
 
 // Actors lists the remote actors, sorted.
 func (h *Host) Actors() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	out := make([]string, 0, len(h.remotes))
 	for id := range h.remotes {
 		out = append(out, id)
@@ -422,10 +440,13 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 	res := results[0]
 	if res.Status == store.StatusPending {
 		h.Kick()
-		ctx, cancel := h.deadline(ctx)
+		ctx, cancel := h.deadline(ctx, r)
 		defer cancel()
 		if res, err = h.e.Await(ctx, actorID, a.RequestID); err != nil {
 			return nil, h.hide(err)
+		}
+		if res.Status == store.StatusPending && r.gone() {
+			return nil, noAccess()
 		}
 	}
 	out := Answer{Status: res.Status, RequestID: a.RequestID, Code: res.Code, Message: res.Message, Step: res.Step}
@@ -435,10 +456,11 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 	return h.answer(actorID, a.BasisStep, out)
 }
 
-// deadline bounds ctx by the action timeout and the life of the host.
-func (h *Host) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
+// deadline bounds ctx by the action timeout, the life of the host and the
+// actor's access.
+func (h *Host) deadline(ctx context.Context, r *remote) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(ctx, h.opts.ActionTimeout)
-	unhook := context.AfterFunc(h.ctx, cancel)
+	unhook := context.AfterFunc(r.ctx, cancel)
 	return ctx, func() { unhook(); cancel() }
 }
 
@@ -461,18 +483,18 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 	from := h.e.Last().Step
 	if since != nil {
 		from = *since
-		ctx, cancel := h.deadline(ctx)
+		ctx, cancel := h.deadline(ctx, r)
 		defer cancel()
 		v, err := h.e.Peek(actorID)
 		if err != nil {
 			return nil, h.hide(err)
 		}
-		for status = ""; status == "" && v.Status != abi.GateEnded; {
-			r.mu.Lock()
-			woken, change := r.woken > from, r.change
-			r.mu.Unlock()
+		for status = ""; v.Status != abi.GateEnded; {
+			woken, change := r.news(from)
 			if woken {
 				status = StatusReady
+			}
+			if status != "" {
 				break
 			}
 			select {
@@ -488,6 +510,9 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 		if v, err := h.e.Peek(actorID); err != nil || v.Status != abi.GateEnded {
 			return nil, stopped()
 		}
+	}
+	if status != StatusReady && r.gone() {
+		return nil, noAccess()
 	}
 	a, err := h.answer(actorID, from, Answer{Status: status})
 	if err != nil {
@@ -534,6 +559,9 @@ func (h *Host) Control(actorID string, c abi.ControlInput) (*Answer, error) {
 // State returns the actor's view. Its canonical JSON is what json.Marshal makes
 // of it, and what observed_view_hash and actor_views refer to.
 func (h *Host) State(actorID string) (abi.StateSnapshot, error) {
+	if _, err := h.remote(actorID); err != nil {
+		return abi.StateSnapshot{}, err
+	}
 	v, err := h.e.View(actorID)
 	return v, h.hide(err)
 }

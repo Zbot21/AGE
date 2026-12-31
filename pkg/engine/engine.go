@@ -177,6 +177,7 @@ type Engine struct {
 	waiters map[reqKey][]chan Result
 	settled []reqKey // awaited requests settled but not yet durable
 	subs    map[*subscription]struct{}
+	roster  map[*func([]abi.ActorRecord)]struct{} // see WatchActors
 
 	err    error // non-nil once halted or closed
 	broken bool  // persistence failed: RAM may be ahead of the save file
@@ -204,6 +205,7 @@ func newEngine(b store.Backend, opts Options) (*Engine, error) {
 		graph: store.NewWorldGraph(), hasher: store.NewWorldHasher(), promptVerbs: map[string][]string{},
 		byKey: map[reqKey]*input{}, pendingBy: map[string]*input{}, cache: map[reqKey]Result{},
 		served: map[string][]servedView{}, waiters: map[reqKey][]chan Result{}, subs: map[*subscription]struct{}{},
+		roster: map[*func([]abi.ActorRecord)]struct{}{},
 	}, nil
 }
 
@@ -546,5 +548,21 @@ func (e *Engine) Subscribe(actorID string, events bool) (<-chan Wake, func()) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		delete(e.subs, s)
+	}
+}
+
+// WatchActors calls f with every actor there is now, and then after each step
+// that spawned or retired actors with their new records. By then the step is
+// durable, and no later one has begun. f runs under the engine's lock: it must
+// return soon and not call the engine.
+func (e *Engine) WatchActors(f func([]abi.ActorRecord)) (cancel func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roster[&f] = struct{}{}
+	f(store.NewOverlay(e.graph).Actors())
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		delete(e.roster, &f)
 	}
 }
