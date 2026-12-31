@@ -144,6 +144,16 @@ seats:
 	wantText(t, age(t, 1, "", "run", "--validate", deadYAML), "unreachable")
 	wantText(t, age(t, 0, "", "run", "--validate", "--skip-probe", deadYAML), "valid: cartridge monbattle")
 
+	// 2b. Plain `age run <world.yaml>` (without --validate) MUST also fail fast on an
+	// unreachable provider or missing api_key_env instead of silently playing default moves!
+	wantText(t, age(t, 1, "", "run", deadYAML, "--memory-only"), "unreachable")
+	missingKeyYAML := filepath.Join(dir, "missing_key.yaml")
+	missingKeyContent := strings.Replace(yamlContent, "base_url:", "api_key_env: MISSING_KEY_FOR_AGE_TEST\n    base_url:", 1)
+	if err := os.WriteFile(missingKeyYAML, []byte(missingKeyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantText(t, age(t, 1, "", "run", missingKeyYAML, "--memory-only"), "MISSING_KEY_FOR_AGE_TEST")
+
 	// 3. --override-player-runners bot:greedy replaces ONLY non-external player seats,
 	// NEVER clobbering external DM seat (token is minted & printed), and completes match!
 	outOverride := age(t, 0, "", "run", yamlPath, "--override-player-runners", "bot:greedy")

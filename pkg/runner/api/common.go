@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -252,27 +253,27 @@ func doJSONPost(
 	body any,
 	remaining *time.Duration,
 	acquireSlot func(context.Context) (func(), error),
-) (status int, respBody []byte, latencyMs int64, timedOut bool, err error) {
+) (status int, respBody []byte, retryAfter time.Duration, latencyMs int64, timedOut bool, err error) {
 	if acquireSlot != nil {
 		release, aerr := acquireSlot(parentCtx)
 		if aerr != nil {
-			return 0, nil, 0, false, aerr
+			return 0, nil, 0, 0, false, aerr
 		}
 		defer release()
 	}
 	if *remaining <= 0 {
-		return 0, nil, 0, true, context.DeadlineExceeded
+		return 0, nil, 0, 0, true, context.DeadlineExceeded
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return 0, nil, 0, false, err
+		return 0, nil, 0, 0, false, err
 	}
 	callCtx, cancel := context.WithTimeout(parentCtx, *remaining)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, 0, false, err
+		return 0, nil, 0, 0, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -287,20 +288,38 @@ func doJSONPost(
 
 	if err != nil {
 		if parentCtx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || callCtx.Err() == context.DeadlineExceeded) {
-			return 0, nil, latencyMs, true, err
+			return 0, nil, 0, latencyMs, true, err
 		}
-		return 0, nil, latencyMs, false, err
+		return 0, nil, 0, latencyMs, false, err
 	}
 	defer resp.Body.Close()
+
+	retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 
 	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if rerr != nil {
 		if parentCtx.Err() == nil && (errors.Is(rerr, context.DeadlineExceeded) || callCtx.Err() == context.DeadlineExceeded) {
-			return resp.StatusCode, nil, latencyMs, true, rerr
+			return resp.StatusCode, nil, retryAfter, latencyMs, true, rerr
 		}
-		return resp.StatusCode, nil, latencyMs, false, rerr
+		return resp.StatusCode, nil, retryAfter, latencyMs, false, rerr
 	}
-	return resp.StatusCode, data, latencyMs, false, nil
+	return resp.StatusCode, data, retryAfter, latencyMs, false, nil
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func httpErrorKind(status int) string {

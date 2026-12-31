@@ -22,8 +22,9 @@ import (
 
 const (
 	DefaultKillGrace       = 5 * time.Second
+	DefaultWaitDelay       = 500 * time.Millisecond
 	defaultPollInterval    = 20 * time.Millisecond
-	defaultPostSubmitGrace = 150 * time.Millisecond
+	defaultPostSubmitGrace = 5 * time.Second
 	maxCaptureBytes        = 4 << 20
 )
 
@@ -35,10 +36,14 @@ func init() {
 // Sandbox encapsulates the Four Mandatory Harness Isolation Rules (Phase 1.5 Section 4.2):
 //  1. Isolated per-seat 0700 WorkDir (wiped on exit unless KeepWorkDirs).
 //  2. Strict env scrubbing with explicit allowlist (baseline + preset + pass_env + seat AGE_*).
-//  3. True host-tool lockout (allow_host_tools: false by default) + isolated per-seat MCP config.
-//  4. Unix process-group supervision (Setpgid: true; SIGTERM -> grace -> SIGKILL to -pgid).
+//  3. Host-tool lockout + isolated per-seat Streamable HTTP MCP config.
+//  4. Unix process-group supervision (Setpgid: true; SIGTERM -> grace -> SIGKILL to -pgid
+//     on every exit path, plus cmd.WaitDelay so a child calling setsid(2) to escape the
+//     process group can never hang the turn or Ctrl-C; note that a setsid(2)-detached
+//     descendant escapes the Unix process group itself).
 type Sandbox struct {
 	KillGrace       time.Duration
+	WaitDelay       time.Duration
 	PollInterval    time.Duration
 	PostSubmitGrace time.Duration
 	PresetAllowEnv  []string
@@ -48,6 +53,7 @@ type Sandbox struct {
 type Invocation struct {
 	Command    string
 	Args       []string
+	Stdin      []byte // optional stdin payload (avoids argv E2BIG on large prompts)
 	PassEnv    []string
 	ExtraFiles map[string][]byte // relative path inside WorkDir -> contents (written 0600)
 }
@@ -90,8 +96,10 @@ func PrepareWorkDir(tc *runner.TurnContext, extraFiles map[string][]byte) (*Seat
 	mcpConfig := map[string]any{
 		"mcpServers": map[string]any{
 			"age": map[string]any{
-				"type": "http",
-				"url":  tc.MCPURL,
+				"disabled":  false,
+				"type":      "http",
+				"url":       tc.MCPURL,
+				"serverUrl": tc.MCPURL,
 				"headers": map[string]string{
 					"Authorization": "Bearer " + tc.BearerToken,
 				},
@@ -202,6 +210,7 @@ func ExpandArgsTemplate(tmpl []string, tc *runner.TurnContext, prep *SeatPrep) [
 		"{{PROMPT}}", prep.PromptText,
 		"{{MCP_URL}}", tc.MCPURL,
 		"{{MCP_CONFIG}}", prep.MCPConfigFile,
+		"{{MCP_CONFIG_PATH}}", prep.MCPConfigFile,
 		"{{MODEL}}", tc.Model,
 		"{{MODEL_ID}}", tc.CanonicalModel,
 		"{{ACTOR_ID}}", tc.ActorID,
@@ -218,7 +227,8 @@ func ExpandArgsTemplate(tmpl []string, tc *runner.TurnContext, prep *SeatPrep) [
 }
 
 // Run executes a single isolated harness turn with host-status-driven single-action
-// completion and Unix process-group supervision (-pgid SIGTERM -> grace -> SIGKILL).
+// completion, WaitDelay protection against setsid-detached children, and Unix
+// process-group supervision (-pgid SIGTERM -> grace -> SIGKILL) on every exit path.
 func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func(prep *SeatPrep) (Invocation, error)) (runner.TurnResult, error) {
 	if tc.AcquireSlot != nil {
 		release, err := tc.AcquireSlot(ctx)
@@ -253,45 +263,27 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 		}
 	}
 
+	// Provide both spec names (AGE_TOKEN, AGE_MCP_CONFIG_PATH) and aliases
+	// (AGE_BEARER_TOKEN, AGE_MCP_CONFIG) for compatibility.
 	seatVars := map[string]string{
-		"AGE_MCP_URL":      tc.MCPURL,
-		"AGE_BEARER_TOKEN": tc.BearerToken,
-		"AGE_ACTOR_ID":     tc.ActorID,
-		"AGE_ROLE":         tc.Role,
-		"AGE_MODEL_ID":     tc.CanonicalModel,
-		"AGE_WORKDIR":      prep.WorkDir,
-		"AGE_STEP":         strconv.FormatUint(tc.BasisStep, 10),
-		"AGE_REQUEST_ID":   tc.RequestID,
-		"AGE_PROMPT_FILE":  prep.PromptFile,
-		"AGE_MCP_CONFIG":   prep.MCPConfigFile,
+		"AGE_MCP_URL":         tc.MCPURL,
+		"AGE_TOKEN":           tc.BearerToken,
+		"AGE_BEARER_TOKEN":    tc.BearerToken,
+		"AGE_ACTOR_ID":        tc.ActorID,
+		"AGE_ROLE":            tc.Role,
+		"AGE_MODEL_ID":        tc.CanonicalModel,
+		"AGE_WORKDIR":         prep.WorkDir,
+		"AGE_STEP":            strconv.FormatUint(tc.BasisStep, 10),
+		"AGE_REQUEST_ID":      tc.RequestID,
+		"AGE_PROMPT_FILE":     prep.PromptFile,
+		"AGE_MCP_CONFIG_PATH": prep.MCPConfigFile,
+		"AGE_MCP_CONFIG":      prep.MCPConfigFile,
 	}
 
-	cmd := exec.Command(inv.Command, inv.Args...)
-	cmd.Dir = prep.WorkDir
-	cmd.Env = BuildScrubbedEnv(os.Environ(), s.PresetAllowEnv, inv.PassEnv, seatVars)
-	setProcessGroup(cmd)
-
-	stdoutBuf := &cappedBuffer{max: maxCaptureBytes}
-	stderrBuf := &cappedBuffer{max: maxCaptureBytes}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
-
-	t0 := time.Now()
-	if err := cmd.Start(); err != nil {
-		return runner.TurnResult{
-			Outcome:     runner.OutcomeTransport,
-			ErrorKind:   "harness_start",
-			ErrorDetail: err.Error(),
-			Calls:       []runner.CallMetrics{{LatencyMs: time.Since(t0).Milliseconds(), ErrorKind: "harness_start"}},
-		}, err
+	waitDelay := s.WaitDelay
+	if waitDelay <= 0 {
+		waitDelay = DefaultWaitDelay
 	}
-	pid := cmd.Process.Pid
-
-	exitCh := make(chan error, 1)
-	go func() {
-		exitCh <- cmd.Wait()
-	}()
-
 	killGrace := s.KillGrace
 	if killGrace <= 0 {
 		killGrace = DefaultKillGrace
@@ -309,15 +301,81 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 		turnTimeout = runner.DefaultTurnTimeout
 	}
 
+	cmd := exec.Command(inv.Command, inv.Args...)
+	cmd.Dir = prep.WorkDir
+	cmd.Env = BuildScrubbedEnv(os.Environ(), s.PresetAllowEnv, inv.PassEnv, seatVars)
+	cmd.WaitDelay = waitDelay
+	if len(inv.Stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(inv.Stdin)
+	}
+	setProcessGroup(cmd)
+
+	stdoutBuf := &cappedBuffer{max: maxCaptureBytes}
+	stderrBuf := &cappedBuffer{max: maxCaptureBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	// Arm single-action turn gate on the host so the subprocess can submit at
+	// most one move while being allowed postSubmitGrace to flush usage and notes.
+	if tc.ArmSingleActionTurn != nil {
+		tc.ArmSingleActionTurn()
+		defer func() {
+			if tc.DisarmSingleActionTurn != nil {
+				tc.DisarmSingleActionTurn()
+			}
+		}()
+	}
+
+	t0 := time.Now()
+	if err := cmd.Start(); err != nil {
+		return runner.TurnResult{
+			Outcome:     runner.OutcomeTransport,
+			ErrorKind:   "harness_start",
+			ErrorDetail: err.Error(),
+			Calls:       []runner.CallMetrics{{LatencyMs: time.Since(t0).Milliseconds(), ErrorKind: "harness_start"}},
+		}, err
+	}
+	pid := cmd.Process.Pid
+
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+	}()
+
+	// cleanupResidualGroup ensures no helper children survive in -pgid even
+	// after the main process has already exited (SIGTERM -> killGrace -> SIGKILL).
+	cleanupResidualGroup := func() {
+		if err := signalProcessGroup(pid, 0); err != nil {
+			return // process group is already empty
+		}
+		_ = signalProcessGroup(pid, syscall.SIGTERM)
+		deadline := time.Now().Add(killGrace)
+		for time.Now().Before(deadline) {
+			if err := signalProcessGroup(pid, 0); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = signalProcessGroup(pid, syscall.SIGKILL)
+	}
+
+	// terminateGroup stops the main process and its entire process group,
+	// bounded so a setsid-detached descendant holding stdio can never hang.
 	terminateGroup := func() {
 		_ = signalProcessGroup(pid, syscall.SIGTERM)
 		select {
 		case <-exitCh:
+			cleanupResidualGroup()
 			return
 		case <-time.After(killGrace):
 		}
 		_ = signalProcessGroup(pid, syscall.SIGKILL)
-		<-exitCh
+		_ = cmd.Process.Kill()
+		select {
+		case <-exitCh:
+		case <-time.After(waitDelay + time.Second):
+		}
+		cleanupResidualGroup()
 	}
 
 	checkDone := func() (host.SeatStatus, bool) {
@@ -336,17 +394,32 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	finishAfterSubmit := func(st host.SeatStatus) (runner.TurnResult, error) {
+		select {
+		case <-exitCh:
+			cleanupResidualGroup()
+		case <-time.After(postSubmitGrace):
+			terminateGroup()
+		}
+		return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
+			// If the seat already submitted its move (e.g. its move just ended the match
+			// or hit stop.max_steps), allow postSubmitGrace for the subprocess to finish
+			// printing its JSON usage envelope and notebook before stopping it.
+			if st, done := checkDone(); done {
+				return finishAfterSubmit(st)
+			}
 			terminateGroup()
 			return runner.TurnResult{Outcome: runner.OutcomeCanceled}, nil
 
 		case <-timer.C:
 			// Check once more if seat submitted right as timeout fired.
 			if st, done := checkDone(); done {
-				terminateGroup()
-				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+				return finishAfterSubmit(st)
 			}
 			terminateGroup()
 			ms := time.Since(t0).Milliseconds()
@@ -359,22 +432,18 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 
 		case <-ticker.C:
 			// Host-authoritative single-action completion:
-			// As soon as host reports pending or committed for this step, the turn is complete!
+			// As soon as host reports pending or committed for this step, the turn
+			// is accepted (and Host's single-action turn gate blocks any 2nd move).
+			// Give the subprocess up to postSubmitGrace to exit cleanly and emit
+			// its JSON usage envelope and notebook, then clean up the process group.
 			if st, done := checkDone(); done {
-				// Give the subprocess a brief window to finish cleanly and emit stdout/notebook,
-				// then forcefully terminate the process group so it can never play a second turn.
-				select {
-				case <-exitCh:
-				case <-time.After(postSubmitGrace):
-					terminateGroup()
-				}
-				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+				return finishAfterSubmit(st)
 			}
 
 		case waitErr := <-exitCh:
 			ms := time.Since(t0).Milliseconds()
-			// Ensure no lingering background descendants survive in the process group.
-			_ = signalProcessGroup(pid, syscall.SIGTERM)
+			// Always clean up any helper processes left behind in -pgid (SIGTERM -> SIGKILL).
+			cleanupResidualGroup()
 			if st, done := checkDone(); done {
 				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
 			}
@@ -408,21 +477,23 @@ func (s *Sandbox) buildActedResult(prep *SeatPrep, stdout string, status host.Se
 	metrics := runner.CallMetrics{LatencyMs: elapsed.Milliseconds()}
 	var nb *string
 
-	// Parse optional JSON output (usage / responding_model / notebook_update).
-	if parsed := parseHarnessJSON(stdout); parsed != nil {
+	if parsed := parseHarnessOutput(stdout); parsed != nil {
 		if parsed.RespondingModel != "" {
 			metrics.RespondingModel = parsed.RespondingModel
 		}
-		metrics.PromptTokens = parsed.PromptTokens
-		metrics.CachedTokens = parsed.CachedTokens
-		metrics.CacheWriteTokens = parsed.CacheWriteTokens
-		metrics.CompletionTokens = parsed.CompletionTokens
+		if parsed.UsageKnown {
+			metrics.PromptTokens = parsed.PromptTokens
+			metrics.CachedTokens = parsed.CachedTokens
+			metrics.CacheWriteTokens = parsed.CacheWriteTokens
+			metrics.CompletionTokens = parsed.CompletionTokens
+			metrics.UsageKnown = true
+		}
 		if parsed.NotebookUpdate != nil {
 			nb = parsed.NotebookUpdate
 		}
 	}
 
-	// Also allow harness scripts to write WorkDir/notebook_update.txt.
+	// Also allow harness scripts/agents to write WorkDir/notebook_update.txt.
 	if nb == nil {
 		if b, err := os.ReadFile(filepath.Join(prep.WorkDir, "notebook_update.txt")); err == nil {
 			text := string(b)
@@ -438,45 +509,182 @@ func (s *Sandbox) buildActedResult(prep *SeatPrep, stdout string, status host.Se
 	}
 }
 
-type harnessJSONOutput struct {
-	RespondingModel  string  `json:"model"`
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CachedTokens     int64   `json:"cached_tokens"`
-	CacheWriteTokens int64   `json:"cache_write_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
+type parsedHarnessOutput struct {
+	RespondingModel  string
+	PromptTokens     int64
+	CachedTokens     int64
+	CacheWriteTokens int64
+	CompletionTokens int64
+	UsageKnown       bool
+	NotebookUpdate   *string
+	Refusal          bool
+}
+
+type rawHarnessEnvelope struct {
+	// Stream-json wrapper (agy --output-format stream-json)
+	Event  string              `json:"event"`
+	Init   *rawHarnessInit     `json:"init"`
+	Result *rawHarnessEnvelope `json:"result"`
+
+	// Common fields (agy --output-format json & flat custom CLIs)
+	Model            string          `json:"model"`
+	Status           string          `json:"status"`
+	Response         string          `json:"response"`
+	Error            string          `json:"error"`
+	StructuredOutput json.RawMessage `json:"structured_output"`
+	Usage            *rawUsage       `json:"usage"`
+
+	// Flat token fields (custom harness:cmd scripts)
+	PromptTokens     *int64  `json:"prompt_tokens"`
+	CachedTokens     *int64  `json:"cached_tokens"`
+	CacheWriteTokens *int64  `json:"cache_write_tokens"`
+	CompletionTokens *int64  `json:"completion_tokens"`
 	NotebookUpdate   *string `json:"notebook_update"`
 	StopReason       string  `json:"stop_reason"`
 	ErrorKind        string  `json:"error_kind"`
 	Refusal          bool    `json:"refusal"`
 }
 
-func parseHarnessJSON(stdout string) *harnessJSONOutput {
+type rawHarnessInit struct {
+	Model string `json:"model"`
+}
+
+type rawUsage struct {
+	InputTokens      *int64 `json:"input_tokens"`
+	OutputTokens     *int64 `json:"output_tokens"`
+	ThinkingTokens   *int64 `json:"thinking_tokens"`
+	CacheReadTokens  *int64 `json:"cache_read_tokens"`
+	CacheWriteTokens *int64 `json:"cache_write_tokens"`
+	PromptTokens     *int64 `json:"prompt_tokens"`
+	CompletionTokens *int64 `json:"completion_tokens"`
+}
+
+// parseHarnessOutput parses both agy headless JSON / stream-json envelopes
+// (usage.input_tokens, usage.output_tokens, usage.thinking_tokens,
+// usage.cache_read_tokens, response, structured_output) and flat harness:cmd JSON.
+func parseHarnessOutput(stdout string) *parsedHarnessOutput {
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
 		return nil
 	}
-	// Try full stdout first, then last JSON line.
-	var out harnessJSONOutput
-	if json.Unmarshal([]byte(trimmed), &out) == nil {
-		return &out
-	}
-	lines := strings.Split(trimmed, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(line, "{") {
-			if json.Unmarshal([]byte(line), &out) == nil {
-				return &out
+
+	var envelopes []rawHarnessEnvelope
+	var single rawHarnessEnvelope
+	if json.Unmarshal([]byte(trimmed), &single) == nil {
+		envelopes = append(envelopes, single)
+	} else {
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "{") {
+				continue
 			}
+			var env rawHarnessEnvelope
+			if json.Unmarshal([]byte(line), &env) == nil {
+				envelopes = append(envelopes, env)
+			}
+		}
+	}
+	if len(envelopes) == 0 {
+		return nil
+	}
+
+	out := &parsedHarnessOutput{}
+	applyEnv := func(env *rawHarnessEnvelope) {
+		if env.Init != nil && env.Init.Model != "" {
+			out.RespondingModel = env.Init.Model
+		}
+		if env.Result != nil {
+			env = env.Result
+		}
+		if env.Model != "" {
+			out.RespondingModel = env.Model
+		}
+		if env.Refusal || strings.EqualFold(env.StopReason, "refusal") || strings.EqualFold(env.ErrorKind, "refusal") {
+			out.Refusal = true
+		}
+		// Nested usage object (agy JSON / stream-json format).
+		if u := env.Usage; u != nil {
+			if u.InputTokens != nil || u.OutputTokens != nil || u.PromptTokens != nil || u.CompletionTokens != nil {
+				out.UsageKnown = true
+			}
+			if u.InputTokens != nil {
+				out.PromptTokens = *u.InputTokens
+			} else if u.PromptTokens != nil {
+				out.PromptTokens = *u.PromptTokens
+			}
+			if u.CacheReadTokens != nil {
+				out.CachedTokens = *u.CacheReadTokens
+			}
+			if u.CacheWriteTokens != nil {
+				out.CacheWriteTokens = *u.CacheWriteTokens
+			}
+			var comp int64
+			if u.OutputTokens != nil {
+				comp += *u.OutputTokens
+			} else if u.CompletionTokens != nil {
+				comp += *u.CompletionTokens
+			}
+			if u.ThinkingTokens != nil {
+				comp += *u.ThinkingTokens
+			}
+			out.CompletionTokens = comp
+		}
+		// Flat token fields (custom harness:cmd format).
+		if env.PromptTokens != nil || env.CompletionTokens != nil {
+			out.UsageKnown = true
+			if env.PromptTokens != nil {
+				out.PromptTokens = *env.PromptTokens
+			}
+			if env.CachedTokens != nil {
+				out.CachedTokens = *env.CachedTokens
+			}
+			if env.CacheWriteTokens != nil {
+				out.CacheWriteTokens = *env.CacheWriteTokens
+			}
+			if env.CompletionTokens != nil {
+				out.CompletionTokens = *env.CompletionTokens
+			}
+		}
+		// Extract notebook_update from top-level field, structured_output, or JSON inside response.
+		if env.NotebookUpdate != nil {
+			out.NotebookUpdate = env.NotebookUpdate
+		} else if len(env.StructuredOutput) > 0 {
+			var m map[string]any
+			if json.Unmarshal(env.StructuredOutput, &m) == nil {
+				if s, ok := m["notebook_update"].(string); ok {
+					out.NotebookUpdate = &s
+				}
+			}
+		} else if env.Response != "" {
+			if nb := extractNotebookFromText(env.Response); nb != nil {
+				out.NotebookUpdate = nb
+			}
+		}
+	}
+
+	for i := range envelopes {
+		applyEnv(&envelopes[i])
+	}
+	return out
+}
+
+func extractNotebookFromText(text string) *string {
+	idx := strings.IndexByte(text, '{')
+	if idx < 0 {
+		return nil
+	}
+	var m map[string]any
+	if err := json.NewDecoder(strings.NewReader(text[idx:])).Decode(&m); err == nil {
+		if s, ok := m["notebook_update"].(string); ok {
+			return &s
 		}
 	}
 	return nil
 }
 
 func detectHarnessRefusal(stdout, stderr string) bool {
-	if p := parseHarnessJSON(stdout); p != nil {
-		if p.Refusal || strings.EqualFold(p.StopReason, "refusal") || strings.EqualFold(p.ErrorKind, "refusal") {
-			return true
-		}
+	if p := parseHarnessOutput(stdout); p != nil && p.Refusal {
+		return true
 	}
 	lower := strings.ToLower(stdout + "\n" + stderr)
 	return strings.Contains(lower, `"stop_reason":"refusal"`) ||

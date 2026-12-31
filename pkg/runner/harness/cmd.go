@@ -23,7 +23,7 @@ func NewCmd(name string, cfg runner.BackendConfig, _ runner.FactoryOptions) (run
 	return &CmdRunner{
 		name:    name,
 		cfg:     cfg,
-		sandbox: &Sandbox{KillGrace: DefaultKillGrace},
+		sandbox: &Sandbox{KillGrace: DefaultKillGrace, WaitDelay: DefaultWaitDelay},
 	}, nil
 }
 

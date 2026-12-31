@@ -33,6 +33,9 @@ func NewOpenAICompat(name string, cfg runner.BackendConfig, _ runner.FactoryOpti
 	if cfg.ToolMode != "native" && cfg.ToolMode != "json_fallback" {
 		return nil, fmt.Errorf("backend %q (openai-compat): unsupported tool_mode %q", name, cfg.ToolMode)
 	}
+	if cfg.APIKeyEnv != "" && os.Getenv(cfg.APIKeyEnv) == "" {
+		return nil, fmt.Errorf("backend %q (openai-compat): environment variable %s is not set", name, cfg.APIKeyEnv)
+	}
 	return &OpenAICompatRunner{
 		name:   name,
 		cfg:    cfg,
@@ -71,13 +74,13 @@ type openAIResponse struct {
 		FinishReason string        `json:"finish_reason"`
 		Message      openAIMessage `json:"message"`
 	} `json:"choices"`
-	Usage struct {
+	Usage *struct {
 		PromptTokens        int64 `json:"prompt_tokens"`
 		CompletionTokens    int64 `json:"completion_tokens"`
 		PromptTokensDetails struct {
 			CachedTokens int64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
-	} `json:"usage"`
+	} `json:"usage,omitempty"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -154,7 +157,7 @@ func (r *OpenAICompatRunner) RunTurn(ctx context.Context, tc *runner.TurnContext
 			// Deliberately never force tool_choice so models that reject it work cleanly.
 		}
 
-		status, respBytes, latencyMs, timedOut, err := doJSONPost(ctx, r.client, endpoint, headers, body, &remaining, tc.AcquireSlot)
+		status, respBytes, retryAfter, latencyMs, timedOut, err := doJSONPost(ctx, r.client, endpoint, headers, body, &remaining, tc.AcquireSlot)
 		if timedOut {
 			result.Calls = append(result.Calls, runner.CallMetrics{LatencyMs: latencyMs, ErrorKind: "timeout"})
 			result.Outcome = runner.OutcomeTimeout
@@ -178,6 +181,7 @@ func (r *OpenAICompatRunner) RunTurn(ctx context.Context, tc *runner.TurnContext
 			result.Calls = append(result.Calls, runner.CallMetrics{LatencyMs: latencyMs, ErrorKind: ek})
 			result.Outcome = runner.OutcomeTransport
 			result.ErrorKind = ek
+			result.RetryAfter = retryAfter
 			result.ErrorDetail = fmt.Sprintf("HTTP %d: %s", status, strings.TrimSpace(string(respBytes)))
 			return result, nil
 		}
@@ -199,11 +203,14 @@ func (r *OpenAICompatRunner) RunTurn(ctx context.Context, tc *runner.TurnContext
 		}
 
 		metrics := runner.CallMetrics{
-			RespondingModel:  parsed.Model,
-			PromptTokens:     parsed.Usage.PromptTokens,
-			CachedTokens:     parsed.Usage.PromptTokensDetails.CachedTokens,
-			CompletionTokens: parsed.Usage.CompletionTokens,
-			LatencyMs:        latencyMs,
+			RespondingModel: parsed.Model,
+			LatencyMs:       latencyMs,
+		}
+		if parsed.Usage != nil {
+			metrics.UsageKnown = true
+			metrics.PromptTokens = parsed.Usage.PromptTokens
+			metrics.CachedTokens = parsed.Usage.PromptTokensDetails.CachedTokens
+			metrics.CompletionTokens = parsed.Usage.CompletionTokens
 		}
 		if len(parsed.Choices) == 0 {
 			metrics.ErrorKind = "empty_response"

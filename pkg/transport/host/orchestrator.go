@@ -13,6 +13,7 @@ import (
 type SeatStatus string
 
 const (
+	SeatIdle      SeatStatus = "idle"
 	SeatMissing   SeatStatus = "missing"
 	SeatPending   SeatStatus = "pending"
 	SeatCommitted SeatStatus = "committed"
@@ -61,7 +62,7 @@ func (h *Host) SeatStatus(actorID string) (SeatTurnStatus, error) {
 	if err != nil {
 		return SeatTurnStatus{}, err
 	}
-	status := SeatCommitted
+	status := SeatIdle
 	switch {
 	case st.Ended:
 		status = SeatCommitted
@@ -70,7 +71,7 @@ func (h *Host) SeatStatus(actorID string) (SeatTurnStatus, error) {
 	case st.Awaited && len(st.AllowedVerbs) > 0:
 		status = SeatMissing
 	default:
-		status = SeatCommitted
+		status = SeatIdle
 	}
 	return SeatTurnStatus{
 		Step:           st.Step,
@@ -84,7 +85,7 @@ func (h *Host) SeatStatus(actorID string) (SeatTurnStatus, error) {
 }
 
 // SeatStatusForStep reports whether actorID's turn starting at basisStep is still
-// missing, pending, or already committed/settled.
+// missing, pending, committed/settled, or idle (not awaited / no legal verbs).
 func (h *Host) SeatStatusForStep(actorID string, basisStep uint64) (SeatStatus, error) {
 	st, err := h.e.SeatState(actorID)
 	if err != nil {
@@ -97,13 +98,29 @@ func (h *Host) SeatStatusForStep(actorID string, basisStep uint64) (SeatStatus, 
 		return SeatCommitted, nil
 	case st.Pending:
 		return SeatPending, nil
-	case !st.Awaited || len(st.AllowedVerbs) == 0:
-		return SeatCommitted, nil
 	case st.PromptStep > basisStep:
 		return SeatCommitted, nil
+	case !st.Awaited || len(st.AllowedVerbs) == 0:
+		return SeatIdle, nil
 	default:
 		return SeatMissing, nil
 	}
+}
+
+// ArmSingleActionTurn enables a one-action turn gate for actorID so a single
+// harness subprocess invocation can submit at most one accepted action while
+// still being given time to exit cleanly and flush its usage and notebook.
+func (h *Host) ArmSingleActionTurn(actorID string) {
+	h.mu.Lock()
+	h.turnGates[actorID] = &turnGateState{armed: true}
+	h.mu.Unlock()
+}
+
+// DisarmSingleActionTurn removes the one-action turn gate for actorID.
+func (h *Host) DisarmSingleActionTurn(actorID string) {
+	h.mu.Lock()
+	delete(h.turnGates, actorID)
+	h.mu.Unlock()
 }
 
 // MissingActors returns sorted actor IDs currently awaited with non-empty
@@ -178,6 +195,19 @@ func (h *Host) SaveNotebook(row store.SeatNotebookRow) error {
 // RecordRunnerSeat writes one resolved seat configuration row through the single SQLite writer.
 func (h *Host) RecordRunnerSeat(row store.RunnerSeatRow) error {
 	return h.e.RecordRunnerCommit(store.RunnerCommit{Seats: []store.RunnerSeatRow{row}})
+}
+
+// LatestNotebookAtOrBefore reads the latest stored notebook for actorID with
+// step <= maxStep through the single SQLite owner.
+func (h *Host) LatestNotebookAtOrBefore(actorID string, maxStep uint64) (string, uint64, bool, error) {
+	var row store.SeatNotebookRow
+	var ok bool
+	err := h.e.ReadRunner(func(rs store.RunnerStore) error {
+		var rerr error
+		row, ok, rerr = rs.LatestSeatNotebookAtOrBefore(actorID, maxStep)
+		return rerr
+	})
+	return row.Content, row.Step, ok, err
 }
 
 // LatestNotebook reads the latest stored notebook for actorID through the single SQLite owner.

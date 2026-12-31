@@ -33,8 +33,12 @@ type CallMetrics struct {
 	CachedTokens     int64
 	CacheWriteTokens int64
 	CompletionTokens int64
-	LatencyMs        int64
-	ErrorKind        string
+	// UsageKnown reports whether token counts were genuinely reported by the
+	// provider/harness. When false, estimated_cost_microusd is stored as NULL
+	// even if the model has an entry in pricing (never disguised as 0).
+	UsageKnown bool
+	LatencyMs  int64
+	ErrorKind  string
 }
 
 // TurnResult is returned by Runner.RunTurn.
@@ -42,6 +46,7 @@ type TurnResult struct {
 	Outcome        TurnOutcomeKind
 	ErrorKind      string
 	ErrorDetail    string
+	RetryAfter     time.Duration // honored on rate-limit / transient retries (e.g. HTTP Retry-After)
 	NotebookUpdate *string
 	ActionStatus   string
 	ResolvedStep   uint64
@@ -82,7 +87,12 @@ type TurnContext struct {
 	// permit BEFORE blocking on peer seats in Host.Act so max_concurrent=1 never
 	// deadlocks simultaneous turns.
 	AcquireSlot func(ctx context.Context) (func(), error)
-	Log         io.Writer
+	// ArmSingleActionTurn / DisarmSingleActionTurn enable the host's one-action
+	// turn gate for harness invocations so a subprocess can take at most one
+	// move while still being given grace time to flush usage and notes.
+	ArmSingleActionTurn    func()
+	DisarmSingleActionTurn func()
+	Log                    io.Writer
 }
 
 // Runner executes turns for a configured backend (direct API or CLI harness).

@@ -58,9 +58,10 @@ func runFakeHarness(mode string) int {
 		}
 		promptBytes, _ := os.ReadFile(os.Getenv("AGE_PROMPT_FILE"))
 		mcpCfgBytes, _ := os.ReadFile(os.Getenv("AGE_MCP_CONFIG"))
-		var settingsBytes []byte
+		var settingsBytes, agentsMCPBytes []byte
 		if wd != "" {
 			settingsBytes, _ = os.ReadFile(filepath.Join(wd, "agy_settings.json"))
+			agentsMCPBytes, _ = os.ReadFile(filepath.Join(wd, ".agents", "mcp_config.json"))
 		}
 		report := map[string]any{
 			"workdir":       wd,
@@ -70,13 +71,14 @@ func runFakeHarness(mode string) int {
 			"prompt":        string(promptBytes),
 			"mcp_config":    string(mcpCfgBytes),
 			"agy_settings":  string(settingsBytes),
+			"agents_mcp":    string(agentsMCPBytes),
 		}
 		b, _ := json.Marshal(report)
 		_ = os.WriteFile(reportPath, b, 0o600)
 	}
 
 	if mode == "spawn_orphan_and_hang" {
-		// Spawn a child process in the same process group that ignores nothing and sleeps 60s.
+		// Spawn a child process in the same process group that sleeps 60s.
 		child := exec.Command("sleep", "60")
 		if err := child.Start(); err != nil {
 			fmt.Fprintln(os.Stderr, "spawn child:", err)
@@ -85,8 +87,40 @@ func runFakeHarness(mode string) int {
 		if pidFile := os.Getenv("FAKE_CHILD_PID_FILE"); pidFile != "" {
 			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 		}
-		// Hang until killed by parent's -pgid supervision.
 		time.Sleep(time.Hour)
+		return 0
+	}
+
+	if mode == "setsid_hang" {
+		// Spawn a child that detaches via Setsid while inheriting stdout/stderr,
+		// reproducing the setsid hang bug if cmd.WaitDelay is not set!
+		child := exec.Command("sleep", "10")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "spawn setsid child:", err)
+			return 2
+		}
+		if pidFile := os.Getenv("FAKE_CHILD_PID_FILE"); pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		}
+		time.Sleep(time.Hour)
+		return 0
+	}
+
+	if mode == "spawn_stubborn_and_exit" {
+		// Spawn a helper in the SAME process group that traps SIGTERM, then exit immediately!
+		child := exec.Command("sh", "-c", "trap '' TERM; sleep 60")
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "spawn stubborn child:", err)
+			return 2
+		}
+		if pidFile := os.Getenv("FAKE_CHILD_PID_FILE"); pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+		}
+		// Give shell a tiny moment to install trap, then exit without acting!
+		time.Sleep(50 * time.Millisecond)
 		return 0
 	}
 
@@ -143,9 +177,25 @@ func runFakeHarness(mode string) int {
 	}
 
 	if mode == "play_and_hang" {
-		// Deliberately refuse to exit after submitting 1 action (would try to stay alive forever).
-		// The harness sandbox must complete the turn as soon as host reports pending/committed!
+		// Attempt a 2nd action right away (using step+1 if step 1 committed!) to prove
+		// Host's single-action turn gate actively rejects it with turn_already_taken!
+		args["request_id"] = reqID + "-second"
+		args["basis_step"] = reply.State.Step
+		reply2, _ := client.CallTool(ctx, verb, args)
+		if secondReport := os.Getenv("FAKE_SECOND_ACTION_FILE"); secondReport != "" {
+			_ = os.WriteFile(secondReport, []byte(reply2.Raw), 0o600)
+		}
+		// Deliberately refuse to exit after submitting 1 action.
 		time.Sleep(time.Hour)
+		return 0
+	}
+
+	if mode == "play_slow_agy_json" {
+		// Sleep 600ms after submitting move (longer than old 150ms grace!), then emit
+		// real `agy --output-format stream-json` envelopes with usage + notebook_update.
+		time.Sleep(600 * time.Millisecond)
+		fmt.Println(`{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-low"}}`)
+		fmt.Println(`{"event":"result","result":{"status":"SUCCESS","response":"{\"notebook_update\":\"agy-note-preserved\"}","usage":{"input_tokens":500,"output_tokens":80,"thinking_tokens":20,"cache_read_tokens":100}}}`)
 		return 0
 	}
 
@@ -277,6 +327,7 @@ seats:
 				Prompt      string            `json:"prompt"`
 				MCPConfig   string            `json:"mcp_config"`
 				AgySettings string            `json:"agy_settings"`
+				AgentsMCP   string            `json:"agents_mcp"`
 			}
 			if err := json.Unmarshal(rawRep, &rep); err != nil {
 				t.Fatal(err)
@@ -304,19 +355,23 @@ seats:
 			if rep.Env["ALLOWED_CUSTOM_VAR"] != "explicitly-allowed" {
 				t.Errorf("pass_env var ALLOWED_CUSTOM_VAR missing: %q", rep.Env["ALLOWED_CUSTOM_VAR"])
 			}
-			for _, required := range []string{"AGE_MCP_URL", "AGE_BEARER_TOKEN", "AGE_ACTOR_ID", "AGE_ROLE", "AGE_MODEL_ID", "AGE_WORKDIR", "AGE_STEP", "AGE_PROMPT_FILE"} {
+			for _, required := range []string{"AGE_MCP_URL", "AGE_TOKEN", "AGE_BEARER_TOKEN", "AGE_ACTOR_ID", "AGE_ROLE", "AGE_MODEL_ID", "AGE_WORKDIR", "AGE_STEP", "AGE_PROMPT_FILE", "AGE_MCP_CONFIG_PATH"} {
 				if rep.Env[required] == "" {
 					t.Errorf("required seat env %s is empty", required)
 				}
 			}
 
-			// Rule 3: Prompt contains rules.md + audience rationale wording; agy_settings locks out host tools.
+			// Rule 3: Prompt contains rules.md + audience rationale wording; agy writes
+			// .agents/mcp_config.json and real agy_settings.json permission deny rules.
 			if !strings.Contains(strings.ToLower(rep.Prompt), "for the audience of the match") {
 				t.Errorf("harness prompt missing audience-facing rationale wording")
 			}
 			if kind == "harness:agy" {
-				if !strings.Contains(rep.AgySettings, `"allowHostTools": false`) || !strings.Contains(rep.AgySettings, `"mcp__age__*"`) {
-					t.Errorf("harness:agy settings missing host-tool lockout:\n%s", rep.AgySettings)
+				if !strings.Contains(rep.AgentsMCP, `"serverUrl"`) || !strings.Contains(rep.AgentsMCP, `"Authorization"`) {
+					t.Errorf("harness:agy missing .agents/mcp_config.json serverUrl/Authorization:\n%s", rep.AgentsMCP)
+				}
+				if !strings.Contains(rep.AgySettings, `"mcp(age/*)"`) || !strings.Contains(rep.AgySettings, `"command(*)"`) {
+					t.Errorf("harness:agy settings missing documented permission rules:\n%s", rep.AgySettings)
 				}
 			}
 
@@ -351,7 +406,9 @@ seats:
 
 func TestHarnessHostStatusSingleActionCompletion(t *testing.T) {
 	exe := testBinaryPath(t)
+	secondFile := filepath.Join(t.TempDir(), "second_action.txt")
 	t.Setenv("FAKE_HARNESS_MODE", "play_and_hang")
+	t.Setenv("FAKE_SECOND_ACTION_FILE", secondFile)
 
 	dbPath := filepath.Join(t.TempDir(), "single_action.sqlite")
 	cfgYAML := fmt.Sprintf(`
@@ -365,14 +422,14 @@ backends:
   hanging_cli:
     kind: harness:cmd
     command: %s
-    pass_env: ["FAKE_HARNESS_MODE"]
+    pass_env: ["FAKE_HARNESS_MODE", "FAKE_SECOND_ACTION_FILE"]
     args_template: ["-test.run=^TestHelperHarnessProcess$"]
 seats:
   p1:
     role: player
     backend: hanging_cli
     model: hang-cli
-    turn_timeout: 15s
+    turn_timeout: 25s
   p2:
     role: player
     backend: bot:greedy
@@ -402,7 +459,7 @@ seats:
 		t.Fatal(err)
 	}
 	t0 := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	res, err := orch.Run(ctx)
 	elapsed := time.Since(t0)
@@ -411,12 +468,248 @@ seats:
 	if err != nil || !res.Paused || res.Step != 1 {
 		t.Fatalf("expected clean pause at step 1, got res=%+v err=%v", res, err)
 	}
-	// If it had waited for the 15s turn_timeout instead of host-status-driven completion,
-	// elapsed would be >= 15s. It should finish in well under 4 seconds!
-	if elapsed > 6*time.Second {
+	// If it had waited for the 25s turn_timeout instead of host-status-driven completion
+	// (5s postSubmitGrace), elapsed would be >= 25s.
+	if elapsed > 12*time.Second {
 		t.Errorf("harness turn did not complete promptly on host status transition: took %v", elapsed)
 	}
+	// Verify Host's single-action turn gate actively rejected the subprocess's 2nd move attempt!
+	secondRaw, err := os.ReadFile(secondFile)
+	if err != nil {
+		t.Fatalf("expected subprocess to record 2nd action attempt result: %v", err)
+	}
+	if !strings.Contains(string(secondRaw), "turn_already_taken") && !strings.Contains(string(secondRaw), "run_stopped") {
+		t.Errorf("expected 2nd action attempt to be rejected by turn gate, got: %s", string(secondRaw))
+	}
 	verifySave(t, dbPath)
+}
+
+func TestHarnessSlowAgyEnvelopeAndUsagePreserved(t *testing.T) {
+	exe := testBinaryPath(t)
+	t.Setenv("FAKE_HARNESS_MODE", "play_slow_agy_json")
+
+	dbPath := filepath.Join(t.TempDir(), "slow_agy.sqlite")
+	cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop:
+  max_steps: 1
+pricing:
+  gemini-4-neon-low: { input: 1.00, cached_input: 0.25, cache_write: 0.00, output: 10.00 }
+backends:
+  agy_fake:
+    kind: harness:cmd
+    command: %s
+    pass_env: ["FAKE_HARNESS_MODE"]
+    args_template: ["-test.run=^TestHelperHarnessProcess$"]
+seats:
+  p1: { role: player, backend: agy_fake, model: gemini-4-neon-low, turn_timeout: 15s }
+  p2: { role: player, backend: bot:greedy }
+`, monbattleDir, dbPath, exe)
+
+	cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(sf, cart, []abi.ActorRecord{
+		{ActorID: "p1", Role: "player"},
+		{ActorID: "p2", Role: "player"},
+	}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := orch.Run(ctx)
+	e.Close()
+	sf.Close()
+	if err != nil || !res.Paused || res.Step != 1 {
+		t.Fatalf("slow agy run failed: res=%+v err=%v", res, err)
+	}
+
+	ro, err := store.OpenSQLite(dbPath, store.SQLiteOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	tel, err := ro.RunnerTelemetry(0, 10)
+	if err != nil || len(tel) != 1 {
+		t.Fatalf("expected 1 telemetry row, got %d err=%v", len(tel), err)
+	}
+	row := tel[0]
+	// Real agy stream-json usage: input=500, cached=100, output=80+thinking=20 => completion=100.
+	// Cost = uncached(400)*1.00 + cached(100)*0.25 + completion(100)*10.00 = 400 + 25 + 1000 = 1425 microUSD.
+	if row.PromptTokens != 500 || row.CachedTokens != 100 || row.CompletionTokens != 100 {
+		t.Errorf("lost agy usage fields: %+v", row)
+	}
+	if row.EstimatedCostMicroUSD == nil || *row.EstimatedCostMicroUSD != 1425 {
+		t.Errorf("expected cost=1425 microUSD, got %v", row.EstimatedCostMicroUSD)
+	}
+	nb, ok, err := ro.LatestSeatNotebook("p1")
+	if err != nil || !ok || nb.Content != "agy-note-preserved" {
+		t.Errorf("lost agy notebook update: ok=%v nb=%+v err=%v", ok, nb, err)
+	}
+}
+
+func TestHarnessAgyDefaultArgvAnd200KBPromptNoE2BIG(t *testing.T) {
+	// Test default harness:agy invocation (NO args_template) with a 200 KB prompt
+	// (>140 KB Linux MAX_ARG_STRLEN) via a tiny shell wrapper script as `command:`.
+	dir := t.TempDir()
+	argsOut := filepath.Join(dir, "argv.txt")
+	stdinOut := filepath.Join(dir, "stdin.txt")
+	scriptPath := filepath.Join(dir, "fake_agy.sh")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncat > %q\nexit 0\n", argsOut, stdinOut)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	agyRunner, err := harness.NewAgy("agy_cli", runner.BackendConfig{
+		Kind:    "harness:agy",
+		Command: scriptPath,
+	}, runner.FactoryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hugeRules := strings.Repeat("Rule text line for E2BIG test.\n", 7000) // ~217 KB
+	tc := &runner.TurnContext{
+		ActorID:        "p1",
+		Role:           "player",
+		BasisStep:      0,
+		RequestID:      "p1-nonce-s0-a0",
+		MCPURL:         "http://127.0.0.1:9999",
+		BearerToken:    "tok123",
+		Model:          "gemini-4-neon-low",
+		CanonicalModel: "harness:agy/gemini-4-neon-low",
+		Params:         map[string]any{"effort": "low"},
+		Rules:          hugeRules,
+		StateJSON:      "{}",
+		TurnTimeout:    5 * time.Second,
+	}
+
+	res, err := agyRunner.RunTurn(context.Background(), tc)
+	if err != nil {
+		t.Fatalf("200KB prompt failed to start (E2BIG?): %v (res=%+v)", err, res)
+	}
+	argvRaw, err := os.ReadFile(argsOut)
+	if err != nil {
+		t.Fatalf("fake_agy did not record argv: %v", err)
+	}
+	argvStr := string(argvRaw)
+	for _, want := range []string{"--input-format", "stream-json", "--output-format", "--disable-slash-commands", "--settings", "--sandbox", "--model", "gemini-4-neon-low", "--effort", "low"} {
+		if !strings.Contains(argvStr, want) {
+			t.Errorf("default harness:agy argv missing %q:\n%s", want, argvStr)
+		}
+	}
+	stdinRaw, err := os.ReadFile(stdinOut)
+	if err != nil || len(stdinRaw) < 200_000 || !strings.Contains(string(stdinRaw), `"event":"user"`) {
+		t.Errorf("expected >200KB stream-json user prompt on stdin, got len=%d err=%v", len(stdinRaw), err)
+	}
+}
+
+func TestHarnessSetsidDoesNotHangAndStubbornHelperIsKilled(t *testing.T) {
+	exe := testBinaryPath(t)
+
+	// 1. Detached setsid child holding stdout/stderr must NOT hang timeout!
+	t.Run("setsid_no_hang", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "setsid.pid")
+		t.Setenv("FAKE_HARNESS_MODE", "setsid_hang")
+		t.Setenv("FAKE_CHILD_PID_FILE", pidFile)
+
+		sb := &harness.Sandbox{
+			KillGrace:    150 * time.Millisecond,
+			WaitDelay:    200 * time.Millisecond,
+			PollInterval: 20 * time.Millisecond,
+		}
+		tc := &runner.TurnContext{
+			ActorID:     "p1",
+			Role:        "player",
+			RequestID:   "p1-s0",
+			MCPURL:      "http://127.0.0.1:1",
+			BearerToken: "tok",
+			TurnTimeout: 250 * time.Millisecond,
+		}
+		t0 := time.Now()
+		res, err := sb.Run(context.Background(), tc, func(prep *harness.SeatPrep) (harness.Invocation, error) {
+			return harness.Invocation{
+				Command: exe,
+				Args:    []string{"-test.run=^TestHelperHarnessProcess$"},
+				PassEnv: []string{"FAKE_HARNESS_MODE", "FAKE_CHILD_PID_FILE"},
+			}, nil
+		})
+		elapsed := time.Since(t0)
+		// Clean up the setsid sleeper created by this test.
+		if raw, rerr := os.ReadFile(pidFile); rerr == nil {
+			if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 0 {
+				_ = syscall.Kill(p, syscall.SIGKILL)
+			}
+		}
+		if err != nil || res.Outcome != runner.OutcomeTimeout {
+			t.Fatalf("expected OutcomeTimeout, got res=%+v err=%v", res, err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("setsid child hung Sandbox.Run for %v!", elapsed)
+		}
+	})
+
+	// 2. Stubborn helper ignoring SIGTERM left behind when main process exits MUST be SIGKILLed!
+	t.Run("stubborn_helper_killed_on_exit", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "stubborn.pid")
+		t.Setenv("FAKE_HARNESS_MODE", "spawn_stubborn_and_exit")
+		t.Setenv("FAKE_CHILD_PID_FILE", pidFile)
+
+		sb := &harness.Sandbox{
+			KillGrace:    150 * time.Millisecond,
+			WaitDelay:    200 * time.Millisecond,
+			PollInterval: 20 * time.Millisecond,
+		}
+		tc := &runner.TurnContext{
+			ActorID:     "p1",
+			Role:        "player",
+			RequestID:   "p1-s0",
+			MCPURL:      "http://127.0.0.1:1",
+			BearerToken: "tok",
+			TurnTimeout: 5 * time.Second,
+		}
+		_, _ = sb.Run(context.Background(), tc, func(prep *harness.SeatPrep) (harness.Invocation, error) {
+			return harness.Invocation{
+				Command: exe,
+				Args:    []string{"-test.run=^TestHelperHarnessProcess$"},
+				PassEnv: []string{"FAKE_HARNESS_MODE", "FAKE_CHILD_PID_FILE"},
+			}, nil
+		})
+		rawPID, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("stubborn child pid not recorded: %v", err)
+		}
+		childPID, _ := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		alive := true
+		for range 30 {
+			if err := syscall.Kill(childPID, 0); err == syscall.ESRCH {
+				alive = false
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if alive {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+			t.Fatalf("stubborn helper pid=%d survived process-group SIGKILL cleanup!", childPID)
+		}
+	})
 }
 
 func TestHarnessProcessGroupOrphanCleanupOnTimeout(t *testing.T) {

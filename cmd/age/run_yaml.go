@@ -158,6 +158,18 @@ func runYAML(yamlPath string, yf yamlRunFlags, out, errOut io.Writer) (err error
 		if err := runner.VerifySeatOverrideBots(cfg, manifest.Bots); err != nil {
 			return err
 		}
+		// Warn when YAML save/cartridge differs from the resumed save file so changes aren't silently ignored.
+		if cfg.Save != "" && filepath.Clean(cfg.Save) != filepath.Clean(savePath) {
+			fmt.Fprintf(errOut, "warning: --resume uses %s (ignoring YAML save: %s)\n", savePath, cfg.Save)
+		}
+		if cfg.Cartridge != "" {
+			if yamlCart, cerr := starlark.LoadDir(cfg.Cartridge, saveConfig); cerr == nil && yamlCart.Hash() != versions[len(versions)-1].CartridgeHash {
+				fmt.Fprintf(errOut, "warning: --resume uses the cartridge stored in %s (YAML cartridge: %s differs; use `age resume --cartridge` to upgrade)\n", savePath, cfg.Cartridge)
+			}
+		}
+		if _, _, err := runner.ValidateBackends(ctx, cfg, runner.ValidateOptions{SkipProbe: yf.skipProbe}); err != nil {
+			return err
+		}
 	} else {
 		if cfg.Cartridge == "" {
 			return errors.New("cartridge path is required in world YAML")
@@ -174,6 +186,11 @@ func runYAML(yamlPath string, yf yamlRunFlags, out, errOut io.Writer) (err error
 			return err
 		}
 		if err := runner.VerifySeatOverrideBots(cfg, manifest.Bots); err != nil {
+			return err
+		}
+		// Preflight backend validation before creating the save file so a missing
+		// API key or unreachable provider fails fast instead of playing default moves.
+		if _, _, err := runner.ValidateBackends(ctx, cfg, runner.ValidateOptions{SkipProbe: yf.skipProbe}); err != nil {
 			return err
 		}
 

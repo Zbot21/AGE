@@ -9,9 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -265,11 +265,12 @@ seats:
 				t.Fatal(err)
 			}
 			defer rawDB.Close()
-			var nonNullCost, nbCount int
+			var nonNullCost, nullCost, nbCount int
 			_ = rawDB.QueryRow(`SELECT COUNT(*) FROM runner_telemetry WHERE estimated_cost_microusd IS NOT NULL`).Scan(&nonNullCost)
+			_ = rawDB.QueryRow(`SELECT COUNT(*) FROM runner_telemetry WHERE estimated_cost_microusd IS NULL`).Scan(&nullCost)
 			_ = rawDB.QueryRow(`SELECT COUNT(*) FROM seat_notebooks WHERE actor_id = 'p1'`).Scan(&nbCount)
-			if nonNullCost != 0 {
-				t.Errorf("expected all unpriced telemetry rows to have NULL cost, found %d non-NULL", nonNullCost)
+			if nonNullCost != 0 || nullCost == 0 {
+				t.Errorf("expected all unpriced telemetry rows to have SQL NULL cost (never 0), got null=%d nonNull=%d", nullCost, nonNullCost)
 			}
 			if nbCount == 0 {
 				t.Errorf("expected seat_notebooks rows for p1, got 0")
@@ -454,8 +455,6 @@ func TestSemaphoreQueueAndPeerWaitDoNotEatTurnTimeout(t *testing.T) {
 	// BOTH must succeed with ZERO timeouts!
 	var inflight atomic.Int32
 	var maxSeen atomic.Int32
-	var mu sync.Mutex
-	_ = mu
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cur := inflight.Add(1)
@@ -689,6 +688,283 @@ on_failure:
 		}
 		if row.EstimatedCostMicroUSD != nil {
 			t.Errorf("expected NULL cost for unpriced refusing model, got %v", *row.EstimatedCostMicroUSD)
+		}
+	}
+}
+
+func TestGeminiPreservesThoughtSignatureAcrossReadChannel(t *testing.T) {
+	// Test Gemini 3 thoughtSignature round-trip: round 1 returns read_channel +
+	// thoughtSignature; round 2 rejects with HTTP 400 if thoughtSignature is missing!
+	t.Setenv("TEST_GEMINI_SIG_KEY", "fake-key")
+
+	cartDir := t.TempDir()
+	cartSrc := `
+load("@age/messages.star", "messages")
+
+def init(ctx, world):
+    return [
+        mut.create("state", "state", {"done": False}),
+        messages.channel("ch_pub", "Public", visibility_mode = "public", history_policy = "full_on_join"),
+        messages.phase(name = "day", mode = "open_floor", active_actor_ids = ["p1"]),
+    ]
+
+def check_gate(world, pending, controls):
+    if world.get_entity("state").get("done"):
+        return gate.ended("done")
+    if not pending:
+        return gate.wait({"p1": ["finish"]})
+    return gate.run("turn", 1, requests = pending)
+
+def finish(ctx, world, args):
+    return [mut.set_prop("state", "done", True)]
+
+def project_view(ctx, world):
+    return lens.view(entities = list(world.entities_by_kind("state")) + messages.project_channels(ctx.actor_id, ctx.role, world))
+
+reg = {"verbs": [verb("finish", finish, roles = ["player"])]}
+messages.register_verbs(reg, roles = ["player"])
+
+cartridge(
+    name = "sigtest",
+    version = "1.0.0",
+    entity_kinds = ["state", "channel", "message", "phase"],
+    init = init,
+    check_gate = check_gate,
+    project_view = project_view,
+    **reg
+)
+`
+	if err := os.WriteFile(filepath.Join(cartDir, "cartridge.star"), []byte(cartSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var round atomic.Int32
+	var verifiedSig atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := round.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			json.NewEncoder(w).Encode(map[string]any{
+				"modelVersion": "gemini-3-test",
+				"candidates": []map[string]any{{
+					"finishReason": "STOP",
+					"content": map[string]any{
+						"role": "model",
+						"parts": []map[string]any{{
+							"thoughtSignature": "sig-gemini3-required-xyz",
+							"functionCall": map[string]any{
+								"name": "read_channel",
+								"args": map[string]any{"channel_id": "ch_pub"},
+							},
+						}},
+					},
+				}},
+				"usageMetadata": map[string]any{"promptTokenCount": 50, "candidatesTokenCount": 10},
+			})
+			return
+		}
+		// Round 2 MUST echo thoughtSignature back on the model's functionCall part!
+		if !strings.Contains(string(raw), `"thoughtSignature":"sig-gemini3-required-xyz"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"code":400,"message":"missing thoughtSignature on model part"}}`))
+			return
+		}
+		verifiedSig.Store(true)
+		json.NewEncoder(w).Encode(map[string]any{
+			"modelVersion": "gemini-3-test",
+			"candidates": []map[string]any{{
+				"finishReason": "STOP",
+				"content": map[string]any{
+					"role": "model",
+					"parts": []map[string]any{{
+						"functionCall": map[string]any{
+							"name": "finish",
+							"args": map[string]any{"rationale": "Read the channel and finished cleanly."},
+						},
+					}},
+				},
+			}},
+			"usageMetadata": map[string]any{"promptTokenCount": 70, "candidatesTokenCount": 15},
+		})
+	}))
+	defer srv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "gemini_sig.sqlite")
+	cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 1
+backends:
+  gm:
+    kind: gemini
+    base_url: %s
+    api_key_env: TEST_GEMINI_SIG_KEY
+seats:
+  p1: { role: player, backend: gm, model: gemini-3-test }
+`, cartDir, dbPath, srv.URL)
+
+	cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 1}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(sf, cart, []abi.ActorRecord{{ActorID: "p1", Role: "player"}}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{Log: &logBuf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := orch.Run(ctx)
+	e.Close()
+	sf.Close()
+	if err != nil || !res.Ended {
+		t.Fatalf("expected clean finish after read_channel + thoughtSignature, got res=%+v err=%v\nlog:\n%s", res, err, logBuf.String())
+	}
+	if !verifiedSig.Load() {
+		t.Fatal("thoughtSignature was not echoed on round 2")
+	}
+	verifySave(t, dbPath)
+}
+
+func TestAPIRetryAfterHonoredAndMissingKeyFailsFast(t *testing.T) {
+	// 1. Missing api_key_env fails fast when constructing runners.
+	if _, err := runner.NewRunner("oa", runner.BackendConfig{
+		Kind:      "openai-compat",
+		BaseURL:   "http://127.0.0.1:1/v1",
+		APIKeyEnv: "DEFINITELY_UNSET_API_KEY_12345",
+	}, runner.FactoryOptions{}); err == nil || !strings.Contains(err.Error(), "DEFINITELY_UNSET_API_KEY_12345") {
+		t.Fatalf("expected missing api_key_env error for openai-compat, got %v", err)
+	}
+	if _, err := runner.NewRunner("gm", runner.BackendConfig{
+		Kind:      "gemini",
+		APIKeyEnv: "DEFINITELY_UNSET_GEMINI_KEY_12345",
+	}, runner.FactoryOptions{}); err == nil || !strings.Contains(err.Error(), "DEFINITELY_UNSET_GEMINI_KEY_12345") {
+		t.Fatalf("expected missing api_key_env error for gemini, got %v", err)
+	}
+
+	// 2. HTTP 429 with Retry-After: 1 must actually wait >= ~900ms before retrying (never hammer in 10ms!).
+	var calls atomic.Int32
+	var firstCallTime, secondCallTime atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			firstCallTime.Store(time.Now().UnixMilli())
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		if n == 2 {
+			secondCallTime.Store(time.Now().UnixMilli())
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(raw, &req)
+		msgs, _ := req["messages"].([]any)
+		userText, _ := msgs[1].(map[string]any)["content"].(string)
+		verb, args := chooseActionFromAffordances(extractAffordancesFromPrompt(userText))
+		args["rationale"] = "Recovered cleanly after Retry-After."
+		argBytes, _ := json.Marshal(args)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"model": "busy-model",
+			"choices": []map[string]any{{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   "c1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      verb,
+							"arguments": string(argBytes),
+						},
+					}},
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 10},
+		})
+	}))
+	defer srv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "retry_after.sqlite")
+	cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop:
+  max_steps: 1
+backends:
+  busy:
+    kind: openai-compat
+    base_url: %s/v1
+seats:
+  p1: { role: player, backend: busy, model: busy-model }
+  p2: { role: player, backend: bot:greedy }
+on_failure:
+  retries: 2
+`, monbattleDir, dbPath, srv.URL)
+
+	cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(sf, cart, []abi.ActorRecord{
+		{ActorID: "p1", Role: "player"},
+		{ActorID: "p2", Role: "player"},
+	}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := orch.Run(ctx)
+	e.Close()
+	sf.Close()
+	if err != nil || !res.Paused || res.Step != 1 {
+		t.Fatalf("expected clean step 1 after Retry-After recovery, got res=%+v err=%v", res, err)
+	}
+	gapMs := secondCallTime.Load() - firstCallTime.Load()
+	if gapMs < 850 {
+		t.Errorf("Retry-After: 1 was not honored! gap between attempt 1 and 2 was only %dms", gapMs)
+	}
+	// Verify p1 did NOT fall back to default_action!
+	ro, err := store.OpenSQLite(dbPath, store.SQLiteOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs, _ := ro.InputsAfter(0, 100)
+	ro.Close()
+	for _, in := range inputs {
+		if in.ActorID == "p1" && in.ModelID == engine.ModelDefault {
+			t.Errorf("p1 fell back to default_action instead of succeeding after Retry-After")
 		}
 	}
 }

@@ -7,7 +7,46 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Zbot21/AGE/pkg/store"
 )
+
+const defaultMaxChronicleBytes = 16384
+
+// BoundChronicleEvents returns the most recent suffix of events whose JSON
+// representation fits within maxBytes, reporting whether older events were omitted.
+func BoundChronicleEvents(events []store.ActorEvent, maxBytes int) ([]store.ActorEvent, bool) {
+	if len(events) == 0 || maxBytes <= 0 {
+		return events, false
+	}
+	full, err := json.Marshal(events)
+	if err == nil && len(full) <= maxBytes {
+		return events, false
+	}
+	// Walk backwards from the newest event, keeping as many recent events as fit.
+	used := 2 // "[]"
+	start := len(events)
+	for i := len(events) - 1; i >= 0; i-- {
+		b, err := json.Marshal(events[i])
+		if err != nil {
+			continue
+		}
+		need := len(b)
+		if start < len(events) {
+			need++ // comma
+		}
+		if used+need > maxBytes {
+			break
+		}
+		used += need
+		start = i
+	}
+	if start == len(events) {
+		// Even the single newest event exceeded maxBytes; include it alone so context isn't empty.
+		return events[len(events)-1:], len(events) > 1
+	}
+	return events[start:], start > 0
+}
 
 // AudienceRationaleInstruction is the standardized, non-refusal-triggering
 // rationale instruction mandated by Phase 1.5 Section 3.3.
@@ -180,8 +219,16 @@ func BuildTurnPrompt(tc *TurnContext) string {
 	}
 
 	if len(tc.Chronicle) > 0 {
+		maxChronBytes := defaultMaxChronicleBytes
+		if tc.StateJSON != "" && len(tc.StateJSON) > maxChronBytes {
+			maxChronBytes = len(tc.StateJSON)
+		}
+		bounded, omitted := BoundChronicleEvents(tc.Chronicle, maxChronBytes)
 		b.WriteString("\n### New Visible Chronicle Events\n")
-		evJSON, _ := json.Marshal(tc.Chronicle)
+		if omitted {
+			fmt.Fprintf(&b, "(Showing most recent %d of %d new events)\n", len(bounded), len(tc.Chronicle))
+		}
+		evJSON, _ := json.Marshal(bounded)
 		b.Write(evJSON)
 		b.WriteByte('\n')
 	}

@@ -28,6 +28,9 @@ func NewGemini(name string, cfg runner.BackendConfig, _ runner.FactoryOptions) (
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultGeminiBaseURL
 	}
+	if cfg.APIKeyEnv != "" && os.Getenv(cfg.APIKeyEnv) == "" {
+		return nil, fmt.Errorf("backend %q (gemini): environment variable %s is not set", name, cfg.APIKeyEnv)
+	}
 	return &GeminiRunner{
 		name:   name,
 		cfg:    cfg,
@@ -50,6 +53,8 @@ type geminiContent struct {
 
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }
@@ -73,12 +78,12 @@ type geminiResponse struct {
 		FinishReason string        `json:"finishReason"`
 		Content      geminiContent `json:"content"`
 	} `json:"candidates"`
-	UsageMetadata struct {
+	UsageMetadata *struct {
 		PromptTokenCount        int64 `json:"promptTokenCount"`
 		CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
 		CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
 		ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
-	} `json:"usageMetadata"`
+	} `json:"usageMetadata,omitempty"`
 	Error *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -221,7 +226,7 @@ func (r *GeminiRunner) RunTurn(ctx context.Context, tc *runner.TurnContext) (run
 			}
 		}
 
-		status, respBytes, latencyMs, timedOut, err := doJSONPost(ctx, r.client, endpoint, headers, body, &remaining, tc.AcquireSlot)
+		status, respBytes, retryAfter, latencyMs, timedOut, err := doJSONPost(ctx, r.client, endpoint, headers, body, &remaining, tc.AcquireSlot)
 		if timedOut {
 			result.Calls = append(result.Calls, runner.CallMetrics{LatencyMs: latencyMs, ErrorKind: "timeout"})
 			result.Outcome = runner.OutcomeTimeout
@@ -245,6 +250,7 @@ func (r *GeminiRunner) RunTurn(ctx context.Context, tc *runner.TurnContext) (run
 			result.Calls = append(result.Calls, runner.CallMetrics{LatencyMs: latencyMs, ErrorKind: ek})
 			result.Outcome = runner.OutcomeTransport
 			result.ErrorKind = ek
+			result.RetryAfter = retryAfter
 			result.ErrorDetail = fmt.Sprintf("HTTP %d: %s", status, strings.TrimSpace(string(respBytes)))
 			return result, nil
 		}
@@ -265,11 +271,14 @@ func (r *GeminiRunner) RunTurn(ctx context.Context, tc *runner.TurnContext) (run
 			respModel = tc.Model
 		}
 		metrics := runner.CallMetrics{
-			RespondingModel:  respModel,
-			PromptTokens:     parsed.UsageMetadata.PromptTokenCount,
-			CachedTokens:     parsed.UsageMetadata.CachedContentTokenCount,
-			CompletionTokens: parsed.UsageMetadata.CandidatesTokenCount + parsed.UsageMetadata.ThoughtsTokenCount,
-			LatencyMs:        latencyMs,
+			RespondingModel: respModel,
+			LatencyMs:       latencyMs,
+		}
+		if parsed.UsageMetadata != nil {
+			metrics.UsageKnown = true
+			metrics.PromptTokens = parsed.UsageMetadata.PromptTokenCount
+			metrics.CachedTokens = parsed.UsageMetadata.CachedContentTokenCount
+			metrics.CompletionTokens = parsed.UsageMetadata.CandidatesTokenCount + parsed.UsageMetadata.ThoughtsTokenCount
 		}
 
 		// Prompt-level safety block -> first-class refusal (no retries).

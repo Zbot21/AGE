@@ -344,7 +344,7 @@ func applyDefaults(cfg *WorldConfig) {
 				s.ActWhen = "awaited"
 			}
 		}
-		if s.TurnTimeout == 0 {
+		if s.TurnTimeout == 0 && s.Backend != "external" {
 			s.TurnTimeout = Duration(DefaultTurnTimeout)
 		}
 		cfg.Seats[id] = s
@@ -357,7 +357,7 @@ func applyDefaults(cfg *WorldConfig) {
 				s.ActWhen = "awaited"
 			}
 		}
-		if s.TurnTimeout == 0 {
+		if s.TurnTimeout == 0 && s.Backend != "external" {
 			s.TurnTimeout = Duration(DefaultTurnTimeout)
 		}
 		cfg.NewActors[role] = s
@@ -442,7 +442,11 @@ func validateSchema(cfg *WorldConfig) error {
 		if s.Backend == "" {
 			return fmt.Errorf("%s: backend is required", label)
 		}
-		if s.TurnTimeout.Duration() <= 0 {
+		if s.Backend == "external" {
+			if s.TurnTimeout.Duration() < 0 {
+				return fmt.Errorf("%s: turn_timeout must be non-negative", label)
+			}
+		} else if s.TurnTimeout.Duration() <= 0 {
 			return fmt.Errorf("%s: turn_timeout must be positive", label)
 		}
 		switch s.ActWhen {
@@ -520,6 +524,64 @@ type ValidateReport struct {
 	EndpointsProbed  int
 }
 
+// ValidateBackends checks referenced backends' env vars, CLI binaries, and
+// endpoint reachability (unless opts.SkipProbe is true) without burning tokens.
+// Called by both `age run --validate` and the startup preflight of `age run <world.yaml>`.
+func ValidateBackends(ctx context.Context, cfg *WorldConfig, opts ValidateOptions) (backendsChecked, endpointsProbed int, err error) {
+	usedBackends := map[string]bool{}
+	for _, s := range cfg.Seats {
+		if s.Backend != "external" && !strings.HasPrefix(s.Backend, "bot:") {
+			usedBackends[s.Backend] = true
+		}
+	}
+	for _, s := range cfg.NewActors {
+		if s.Backend != "external" && !strings.HasPrefix(s.Backend, "bot:") {
+			usedBackends[s.Backend] = true
+		}
+	}
+
+	probeTimeout := opts.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = 5 * time.Second
+	}
+
+	for name := range usedBackends {
+		b := cfg.Backends[name]
+		if b.APIKeyEnv != "" && os.Getenv(b.APIKeyEnv) == "" {
+			return 0, 0, fmt.Errorf("backend %q: environment variable %s is not set", name, b.APIKeyEnv)
+		}
+		switch b.Kind {
+		case "harness:agy":
+			bin := b.Command
+			if bin == "" {
+				bin = "agy"
+			}
+			if _, err := exec.LookPath(bin); err != nil {
+				return 0, 0, fmt.Errorf("backend %q (%s): CLI binary %q not found on PATH: %w", name, b.Kind, bin, err)
+			}
+		case "harness:cmd":
+			if _, err := exec.LookPath(b.Command); err != nil {
+				return 0, 0, fmt.Errorf("backend %q (%s): command %q not found on PATH: %w", name, b.Kind, b.Command, err)
+			}
+		case "openai-compat":
+			if !opts.SkipProbe {
+				if err := probeEndpoint(ctx, b.BaseURL, probeTimeout); err != nil {
+					return 0, 0, fmt.Errorf("backend %q: endpoint %s unreachable: %w", name, b.BaseURL, err)
+				}
+				endpointsProbed++
+			}
+		case "gemini":
+			if !opts.SkipProbe && b.BaseURL != "" {
+				if err := probeEndpoint(ctx, b.BaseURL, probeTimeout); err != nil {
+					return 0, 0, fmt.Errorf("backend %q: endpoint %s unreachable: %w", name, b.BaseURL, err)
+				}
+				endpointsProbed++
+			}
+		}
+	}
+	return len(usedBackends), endpointsProbed, nil
+}
+
 // Validate checks a WorldConfig end-to-end without starting a run or burning any tokens:
 // cartridge load, bot names, required env vars, CLI binaries, and endpoint reachability.
 func Validate(ctx context.Context, cfg *WorldConfig, opts ValidateOptions) (*ValidateReport, error) {
@@ -540,76 +602,35 @@ func Validate(ctx context.Context, cfg *WorldConfig, opts ValidateOptions) (*Val
 		}
 	}
 
-	usedBackends := map[string]bool{}
-	checkBotOrBackend := func(label string, s SeatConfig) error {
+	checkBot := func(label string, s SeatConfig) error {
 		if botName, ok := strings.CutPrefix(s.Backend, "bot:"); ok {
 			if !slices.Contains(manifest.Bots, botName) {
 				return fmt.Errorf("%s: cartridge %q has no bot %q (available: %v)", label, manifest.Name, botName, manifest.Bots)
 			}
-			return nil
-		}
-		if s.Backend != "external" {
-			usedBackends[s.Backend] = true
 		}
 		return nil
 	}
 	for id, s := range cfg.Seats {
-		if err := checkBotOrBackend("seat "+id, s); err != nil {
+		if err := checkBot("seat "+id, s); err != nil {
 			return nil, err
 		}
 	}
 	for role, s := range cfg.NewActors {
-		if err := checkBotOrBackend("new_actors."+role, s); err != nil {
+		if err := checkBot("new_actors."+role, s); err != nil {
 			return nil, err
 		}
 	}
 
-	probeTimeout := opts.ProbeTimeout
-	if probeTimeout <= 0 {
-		probeTimeout = 5 * time.Second
-	}
-
-	probed := 0
-	for name := range usedBackends {
-		b := cfg.Backends[name]
-		if b.APIKeyEnv != "" && os.Getenv(b.APIKeyEnv) == "" {
-			return nil, fmt.Errorf("backend %q: environment variable %s is not set", name, b.APIKeyEnv)
-		}
-		switch b.Kind {
-		case "harness:agy":
-			bin := b.Command
-			if bin == "" {
-				bin = "agy"
-			}
-			if _, err := exec.LookPath(bin); err != nil {
-				return nil, fmt.Errorf("backend %q (%s): CLI binary %q not found on PATH: %w", name, b.Kind, bin, err)
-			}
-		case "harness:cmd":
-			if _, err := exec.LookPath(b.Command); err != nil {
-				return nil, fmt.Errorf("backend %q (%s): command %q not found on PATH: %w", name, b.Kind, b.Command, err)
-			}
-		case "openai-compat":
-			if !opts.SkipProbe {
-				if err := probeEndpoint(ctx, b.BaseURL, probeTimeout); err != nil {
-					return nil, fmt.Errorf("backend %q: endpoint %s unreachable: %w", name, b.BaseURL, err)
-				}
-				probed++
-			}
-		case "gemini":
-			if !opts.SkipProbe && b.BaseURL != "" {
-				if err := probeEndpoint(ctx, b.BaseURL, probeTimeout); err != nil {
-					return nil, fmt.Errorf("backend %q: endpoint %s unreachable: %w", name, b.BaseURL, err)
-				}
-				probed++
-			}
-		}
+	backendsChecked, probed, err := ValidateBackends(ctx, cfg, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ValidateReport{
 		CartridgeName:    manifest.Name,
 		CartridgeVersion: manifest.Version,
 		SeatsChecked:     len(cfg.Seats),
-		BackendsChecked:  len(usedBackends),
+		BackendsChecked:  backendsChecked,
 		EndpointsProbed:  probed,
 	}, nil
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -87,6 +88,7 @@ func pickMonbattleMove(ctx context.Context, tc *runner.TurnContext, rationale, n
 						RespondingModel:  tc.Model,
 						PromptTokens:     100,
 						CompletionTokens: 20,
+						UsageKnown:       true,
 						LatencyMs:        5,
 					}},
 				}
@@ -111,6 +113,7 @@ func pickMonbattleMove(ctx context.Context, tc *runner.TurnContext, rationale, n
 						RespondingModel:  tc.Model,
 						PromptTokens:     100,
 						CompletionTokens: 20,
+						UsageKnown:       true,
 						LatencyMs:        5,
 					}},
 				}
@@ -954,7 +957,14 @@ seats:
 		}
 	}
 
-	// Verify SQLite NULL vs priced cost in raw SQL.
+	// Verify SQLite NULL vs priced cost in raw SQL AND verify fork step-indexing:
+	// notes & telemetry are stamped with targetStep = basisStep + 1, so step 3's
+	// move (chosen at basisStep=2) must NOT appear in a fork at step 2!
+	for _, n := range nbAll {
+		if strings.Contains(n.Content, "at-step-2") {
+			t.Errorf("fork at step 2 leaked notebook written while deciding step 3: %+v", n)
+		}
+	}
 	rawDB, err := sql.Open("sqlite", forkPath)
 	if err != nil {
 		t.Fatal(err)
@@ -971,3 +981,271 @@ seats:
 		t.Errorf("expected both NULL unpriced rows and priced=200000 rows; got null=%d priced=%d", nullCount, pricedCount)
 	}
 }
+
+func TestResumeDoesNotReplayOldChronicleAndBoundsLargeHistory(t *testing.T) {
+	// 1. Unit-test chronicle bounding keeps the most recent events within maxBytes.
+	var huge []store.ActorEvent
+	for i := uint64(1); i <= 200; i++ {
+		huge = append(huge, store.ActorEvent{
+			Seq:     i,
+			Step:    i,
+			EventID: fmt.Sprintf("ev-%04d", i),
+			Type:    "big_event",
+			Payload: map[string]abi.Value{"msg": abi.Str(strings.Repeat("x", 200))},
+		})
+	}
+	bounded, omitted := runner.BoundChronicleEvents(huge, 2000)
+	if !omitted || len(bounded) == 0 || len(bounded) >= len(huge) {
+		t.Fatalf("expected chronicle to be bounded: omitted=%v len=%d/%d", omitted, len(bounded), len(huge))
+	}
+	if bounded[len(bounded)-1].Seq != 200 {
+		t.Errorf("expected newest event seq=200 to be preserved, got %d", bounded[len(bounded)-1].Seq)
+	}
+
+	// 2. Resume at step 2: first resumed turn must NOT receive step 1-2 events as "new".
+	var firstResumedChronicleLen atomic.Int32
+	firstResumedChronicleLen.Store(-1)
+	var captureChronicle atomic.Bool
+
+	mockKind := "mock-resume-chronicle"
+	mock := &mockRunner{
+		kind:   mockKind,
+		prefix: "m",
+		onTurn: func(ctx context.Context, tc *runner.TurnContext) (runner.TurnResult, error) {
+			if captureChronicle.CompareAndSwap(true, false) {
+				firstResumedChronicleLen.Store(int32(len(tc.Chronicle)))
+			}
+			return pickMonbattleMove(ctx, tc, "Testing resume chronicle cursor.", ""), nil
+		},
+	}
+	registerTestBackend(t, mockKind, mock)
+
+	dbPath := filepath.Join(t.TempDir(), "resume_chron.sqlite")
+	yaml1 := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop:
+  max_steps: 2
+backends:
+  b: { kind: %s }
+seats:
+  p1: { role: player, backend: b, model: m1 }
+  p2: { role: player, backend: bot:greedy }
+`, monbattleDir, dbPath, mockKind)
+
+	cfg1, err := runner.ParseConfig([]byte(yaml1), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg1.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := engine.New(sf, cart, []abi.ActorRecord{
+		{ActorID: "p1", Role: "player"},
+		{ActorID: "p2", Role: "player"},
+	}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch1, err := runner.NewOrchestrator(e1, cfg1, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := orch1.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e1.Close()
+	sf.Close()
+
+	// Resume at step 2 with max_steps: 3 and verify first turn sees 0 old events!
+	captureChronicle.Store(true)
+	cfg2, err := runner.ParseConfig([]byte(strings.Replace(yaml1, "max_steps: 2", "max_steps: 3", 1)), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf2, err := store.OpenSQLite(dbPath, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := engine.Resume(sf2, starlark.Load, nil, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch2, err := runner.NewOrchestrator(e2, cfg2, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch2.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e2.Close()
+	sf2.Close()
+
+	if got := firstResumedChronicleLen.Load(); got != 0 {
+		t.Errorf("first turn after resume presented %d old chronicle events as new (want 0)", got)
+	}
+}
+
+func TestDynamicBotInNewActorsAndExternalTurnTimeout(t *testing.T) {
+	// 1. Dynamic cartridge bot assigned via new_actors on spawn_actor (including connect log).
+	cartDir := t.TempDir()
+	cartSrc := `
+def init(ctx, world):
+    return [mut.create("state", "state", {"phase": "founder", "done": 0})]
+
+def check_gate(world, pending, controls):
+    st = world.get_entity("state")
+    if st.get("done") >= 2:
+        return gate.ended("heir finished")
+    if st.get("phase") == "founder":
+        if not pending:
+            return gate.wait({"founder": ["summon"]})
+        return gate.run("turn", 1, requests = pending)
+    if st.get("phase") == "waiting_connect":
+        if "heir" not in world.connected_actors():
+            return gate.wait({"heir": []})
+        return gate.run("arrival", 0)
+    if not pending:
+        return gate.wait({"heir": ["work"]})
+    return gate.run("turn", 1, requests = pending)
+
+def summon(ctx, world, args):
+    return [
+        mut.spawn_actor("heir", "successor"),
+        mut.retire_actor("founder"),
+        mut.set_prop("state", "phase", "waiting_connect"),
+    ]
+
+def arrival(ctx, world):
+    return [mut.set_prop("state", "phase", "heir")]
+
+def work(ctx, world, args):
+    return [mut.add("state", "done", 1)]
+
+def project_view(ctx, world):
+    return lens.view(entities = world.entities_by_kind("state"))
+
+def helper_bot(ctx, view):
+    if ctx.role == "founder":
+        return action("summon", rationale = "passing torch")
+    return action("work", rationale = "doing successor work")
+
+cartridge(
+    name = "dynbot",
+    version = "1.0.0",
+    entity_kinds = ["state"],
+    init = init,
+    check_gate = check_gate,
+    project_view = project_view,
+    bots = {"helper": helper_bot},
+    verbs = [
+        verb("summon", summon, roles = ["founder"]),
+        verb("work", work, roles = ["successor"]),
+    ],
+    on_step_end = [hook("arrival", arrival, step_kinds = ["arrival"])],
+)
+`
+	if err := writeFileHelper(filepath.Join(cartDir, "cartridge.star"), []byte(cartSrc)); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "dynbot.sqlite")
+	cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 1
+seats:
+  founder: { role: founder, backend: bot:helper }
+new_actors:
+  successor: { backend: bot:helper }
+`, cartDir, dbPath)
+	cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 1}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(sf, cart, []abi.ActorRecord{{ActorID: "founder", Role: "founder"}}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := orch.Run(ctx)
+	e.Close()
+	sf.Close()
+	if err != nil || !res.Ended || res.EndReason != "heir finished" {
+		t.Fatalf("dynamic bot in new_actors failed: res=%+v err=%v", res, err)
+	}
+	verifyDB(t, dbPath)
+
+	// 2. External player seat with explicit turn_timeout and act_when: awaited times out cleanly.
+	dbExt := filepath.Join(t.TempDir(), "ext_timeout.sqlite")
+	extYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop:
+  max_steps: 1
+seats:
+  p1: { role: player, backend: external, act_when: awaited, turn_timeout: 150ms }
+  p2: { role: player, backend: bot:greedy }
+on_failure:
+  then: default_action
+`, monbattleDir, dbExt)
+	cfgExt, err := runner.ParseConfig([]byte(extYAML), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	monCart, err := starlark.LoadDir(cfgExt.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfExt, err := store.CreateSQLite(dbExt, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eExt, err := engine.New(sfExt, monCart, []abi.ActorRecord{
+		{ActorID: "p1", Role: "player"},
+		{ActorID: "p2", Role: "player"},
+	}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orchExt, err := runner.NewOrchestrator(eExt, cfgExt, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resExt, err := orchExt.Run(ctx)
+	eExt.Close()
+	sfExt.Close()
+	if err != nil || !resExt.Paused || resExt.Step != 1 {
+		t.Fatalf("expected external player timeout to force step 1, got res=%+v err=%v", resExt, err)
+	}
+	verifyDB(t, dbExt)
+}
+
+func writeFileHelper(path string, data []byte) error {
+	return os.WriteFile(path, data, 0o600)
+}
+

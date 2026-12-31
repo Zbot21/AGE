@@ -103,6 +103,7 @@ type RunnerStore interface {
 	RunnerTelemetry(from, to uint64) ([]RunnerTelemetryRow, error)
 	SeatNotebooks(from, to uint64) ([]SeatNotebookRow, error)
 	LatestSeatNotebook(actorID string) (SeatNotebookRow, bool, error)
+	LatestSeatNotebookAtOrBefore(actorID string, maxStep uint64) (SeatNotebookRow, bool, error)
 	RunnerSeats(upToStep uint64) ([]RunnerSeatRow, error)
 	TotalTelemetryCostMicroUSD() (int64, error)
 }
@@ -216,6 +217,25 @@ func (s *SQLite) LatestSeatNotebook(actorID string) (SeatNotebookRow, bool, erro
 	}
 	var v SeatNotebookRow
 	err := s.db.QueryRow(`SELECT step, actor_id, content FROM seat_notebooks WHERE actor_id = ? ORDER BY step DESC LIMIT 1`, actorID).
+		Scan(asInt(&v.Step), &v.ActorID, &v.Content)
+	if err == sql.ErrNoRows {
+		return SeatNotebookRow{}, false, nil
+	}
+	if err != nil {
+		return SeatNotebookRow{}, false, err
+	}
+	return v, true, nil
+}
+
+// LatestSeatNotebookAtOrBefore returns the most recent notebook entry for actorID
+// with step <= maxStep. Prompts at basisStep read only notes up to basisStep so
+// uncommitted or future-fork notes never leak.
+func (s *SQLite) LatestSeatNotebookAtOrBefore(actorID string, maxStep uint64) (SeatNotebookRow, bool, error) {
+	if has, err := s.hasTable("seat_notebooks"); err != nil || !has {
+		return SeatNotebookRow{}, false, err
+	}
+	var v SeatNotebookRow
+	err := s.db.QueryRow(`SELECT step, actor_id, content FROM seat_notebooks WHERE actor_id = ? AND step <= ? ORDER BY step DESC LIMIT 1`, actorID, int64(maxStep)).
 		Scan(asInt(&v.Step), &v.ActorID, &v.Content)
 	if err == sql.ErrNoRows {
 		return SeatNotebookRow{}, false, nil

@@ -122,6 +122,12 @@ type Host struct {
 	retired     []*remote                     // to be logged as disconnected
 	retiredBots []retiredBot                  // dynamically assigned bots to disconnect
 	retiredIDs  []string                      // for OnRetire
+	turnGates   map[string]*turnGateState     // optional single-action turn gate for harness seats
+}
+
+type turnGateState struct {
+	armed bool
+	spent bool
 }
 
 type retiredBot struct {
@@ -143,7 +149,7 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 		bots[k] = v
 	}
 	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]*remote{}, remotes: map[string]*remote{},
-		bots: bots, dynamicBots: map[string]string{}, stdio: map[string]Remote{},
+		bots: bots, dynamicBots: map[string]string{}, stdio: map[string]Remote{}, turnGates: map[string]*turnGateState{},
 		kick: make(chan struct{}, 1), activity: make(chan struct{}, 1), ctx: ctx, stop: stop, ended: make(chan struct{})}
 	for _, r := range opts.Remotes {
 		sum := sha256.Sum256([]byte(r.Token))
@@ -471,6 +477,13 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 		if h.ctx.Err() != nil {
 			return nil, stopped()
 		}
+		h.mu.Lock()
+		gate := h.turnGates[actorID]
+		alreadySpent := gate != nil && gate.armed && gate.spent
+		h.mu.Unlock()
+		if alreadySpent {
+			return nil, refuse(http.StatusConflict, "turn_already_taken", "you already submitted an action for this turn; finish and exit")
+		}
 		verbs, err := h.e.Verbs(h.Role(actorID))
 		if err != nil {
 			return nil, h.hide(err)
@@ -489,6 +502,13 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 		return nil, h.hide(err)
 	}
 	res := results[0]
+	if res.Status == store.StatusPending || res.Status == store.StatusCommitted || res.Status == store.StatusFizzled {
+		h.mu.Lock()
+		if gate := h.turnGates[actorID]; gate != nil && gate.armed {
+			gate.spent = true
+		}
+		h.mu.Unlock()
+	}
 	if res.Status == store.StatusPending {
 		h.Kick()
 		h.notifyActivity()

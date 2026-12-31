@@ -290,10 +290,28 @@ func (o *Orchestrator) onSeated(runCtx context.Context, s host.AssignedSeat) {
 
 	if s.Assignment.Kind == host.AssignExternal {
 		o.logf("token of %s (role %s): %s", s.Actor.ActorID, s.Actor.Role, s.Token)
+		if rs.seatCfg.ActWhen != "manual" && rs.seatCfg.TurnTimeout.Duration() > 0 {
+			seatCtx, cancel := context.WithCancel(runCtx)
+			o.seatsMu.Lock()
+			if prev := o.seatCancels[s.Actor.ActorID]; prev != nil {
+				prev()
+			}
+			o.seatCancels[s.Actor.ActorID] = cancel
+			o.seatsMu.Unlock()
+			o.seatWG.Add(1)
+			go func() {
+				defer o.seatWG.Done()
+				defer cancel()
+				o.runExternalTimeoutLoop(seatCtx, rs)
+			}()
+		}
 		return
 	}
 	if s.Assignment.Kind != host.AssignRemote || rs.runner == nil {
 		return
+	}
+	if o.cfg.Stop.MaxCostUSD > 0 && EstimateCostMicroUSD(o.cfg.Pricing, rs.model, rs.canonicalID, 1, 0, 0, 0) == nil {
+		o.logf("warning: stop.max_cost_usd is set, but seat %q (model %q) has no pricing entry and will not count toward the budget", rs.actorID, rs.model)
 	}
 	if rs.seatCfg.ActWhen == "manual" {
 		return
@@ -696,13 +714,127 @@ func (o *Orchestrator) acquireSemaphore(ctx context.Context, backendName string)
 	}
 }
 
-func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token string) {
-	mcpClient, err := ConnectMCP(ctx, o.mcpURL, token)
-	if err != nil {
-		if ctx.Err() == nil {
-			o.logf("seat %s: MCP connect failed: %v", rs.actorID, err)
+// runExternalTimeoutLoop enforces an explicit turn_timeout on an external
+// (human/Studio) player seat when act_when != "manual" and turn_timeout > 0.
+func (o *Orchestrator) runExternalTimeoutLoop(ctx context.Context, rs resolvedSeat) {
+	wakes, cancelSub := o.host.Subscribe(rs.actorID)
+	defer cancelSub()
+
+	timeout := rs.seatCfg.TurnTimeout.Duration()
+	var armedPrompt uint64
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+			timerCh = nil
 		}
-		return
+	}
+	defer stopTimer()
+
+	syncTimer := func() {
+		st, err := o.host.SeatStatus(rs.actorID)
+		if err != nil || st.Ended || st.Status != host.SeatMissing {
+			stopTimer()
+			return
+		}
+		if o.isSeatFailed(rs.actorID, st.PromptStep) {
+			stopTimer()
+			return
+		}
+		if timer == nil || armedPrompt != st.PromptStep {
+			stopTimer()
+			armedPrompt = st.PromptStep
+			timer = time.NewTimer(timeout)
+			timerCh = timer.C
+		}
+	}
+
+	syncTimer()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-o.host.Ended():
+			return
+		case <-wakes:
+			syncTimer()
+		case <-poll.C:
+			syncTimer()
+		case <-timerCh:
+			stopTimer()
+			st, err := o.host.SeatStatus(rs.actorID)
+			if err == nil && !st.Ended && st.Status == host.SeatMissing && st.PromptStep == armedPrompt {
+				o.logf("external seat %s hit turn_timeout (%s) at step %d", rs.actorID, timeout, st.Step)
+				o.markSeatFailed(rs.actorID, st.PromptStep, "timeout")
+			}
+		}
+	}
+}
+
+// drainChronicle pages through all visible events after sinceSeq so long worlds
+// (>1000 events) always advance cleanly to the newest cursor.
+func drainChronicle(ctx context.Context, mcpClient *MCPClient, sinceSeq uint64) ([]store.ActorEvent, uint64, error) {
+	var all []store.ActorEvent
+	cursor := sinceSeq
+	for {
+		evs, nextSeq, more, err := mcpClient.ReadChronicle(ctx, cursor)
+		if err != nil {
+			return all, cursor, err
+		}
+		all = append(all, evs...)
+		if nextSeq > cursor {
+			cursor = nextSeq
+		}
+		if !more || len(evs) == 0 {
+			return all, cursor, nil
+		}
+	}
+}
+
+func retryWait(ctx context.Context, retryNum int, retryAfter time.Duration) bool {
+	delay := retryAfter
+	if delay <= 0 {
+		shift := min(retryNum-1, 6)
+		delay = min(250*time.Millisecond<<shift, 10*time.Second)
+	}
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token string) {
+	var mcpClient *MCPClient
+	maxRetries := o.cfg.OnFailure.MaxRetries()
+	for attempt := 0; ; attempt++ {
+		var err error
+		mcpClient, err = ConnectMCP(ctx, o.mcpURL, token)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		o.logf("seat %s: MCP connect failed (attempt %d): %v", rs.actorID, attempt+1, err)
+		if attempt >= maxRetries {
+			if st, serr := o.host.SeatStatus(rs.actorID); serr == nil {
+				o.markSeatFailed(rs.actorID, st.PromptStep, "mcp_connect")
+			}
+			return
+		}
+		if !retryWait(ctx, attempt+1, 0) {
+			return
+		}
 	}
 	defer mcpClient.Close()
 
@@ -716,13 +848,13 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 
 	var lastChronicleSeq uint64
 	var lastOwnStep uint64
-	var initializedOnEvent bool
-	if rs.seatCfg.ActWhen == "on_event" {
-		// Seed chronicle cursor so we only react to genuinely new events.
-		if _, nextSeq, _, err := mcpClient.ReadChronicle(ctx, 0); err == nil {
+	// On resume (or mid-run join at step > 0), or for act_when: on_event, start
+	// from the current end of the chronicle so old history is NOT presented as
+	// "New Visible Chronicle Events".
+	if rs.seatCfg.ActWhen == "on_event" || o.host.LastStep().Step > 0 {
+		if _, nextSeq, err := drainChronicle(ctx, mcpClient, 0); err == nil {
 			lastChronicleSeq = nextSeq
 		}
-		initializedOnEvent = true
 	}
 
 	// Evaluate immediately once, then on every wake or host activity.
@@ -777,25 +909,21 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 			continue
 		}
 		if st.Status != host.SeatMissing {
-			// pending or committed: NEVER invoke the model!
+			// idle, pending, or committed: NEVER invoke the model!
 			continue
 		}
 		if o.isSeatFailed(rs.actorID, st.PromptStep) {
 			continue
 		}
 
-		// Enforce act_when policy.
+		// Enforce act_when policy and advance chronicle cursor cleanly past >1000 events.
 		var newEvents []store.ActorEvent
 		if rs.seatCfg.ActWhen == "on_event" {
-			evs, nextSeq, _, err := mcpClient.ReadChronicle(ctx, lastChronicleSeq)
+			evs, nextSeq, err := drainChronicle(ctx, mcpClient, lastChronicleSeq)
 			if err != nil {
 				continue
 			}
 			lastChronicleSeq = nextSeq
-			if !initializedOnEvent {
-				initializedOnEvent = true
-				continue
-			}
 			// Ignore events emitted exclusively by this actor's own previous step
 			// (prevents DM self-wake loops).
 			hasExternalEvent := false
@@ -810,7 +938,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 			}
 			newEvents = evs
 		} else {
-			if evs, nextSeq, _, err := mcpClient.ReadChronicle(ctx, lastChronicleSeq); err == nil {
+			if evs, nextSeq, err := drainChronicle(ctx, mcpClient, lastChronicleSeq); err == nil {
 				newEvents = evs
 				lastChronicleSeq = nextSeq
 			}
@@ -859,13 +987,25 @@ func (o *Orchestrator) executeSeatTurn(
 
 		// Host-authoritative check before acquiring semaphore / invoking model.
 		curStatus, err := o.host.SeatStatusForStep(rs.actorID, basisStep)
-		if err != nil || curStatus == host.SeatPending || curStatus == host.SeatCommitted {
+		if err != nil || curStatus == host.SeatPending || curStatus == host.SeatCommitted || curStatus == host.SeatIdle {
 			return 0
 		}
 
 		snap, rawState, err := mcpClient.ReadState(ctx)
 		if err != nil {
-			return 0
+			if ctx.Err() != nil {
+				return 0
+			}
+			transportRetries++
+			if transportRetries > maxRetries {
+				o.logf("seat %s at step %d: ReadState failed after retries: %v", rs.actorID, basisStep, err)
+				o.markSeatFailed(rs.actorID, promptStep, "mcp_read_state")
+				return 0
+			}
+			if !retryWait(ctx, transportRetries, 0) {
+				return 0
+			}
+			continue
 		}
 		if snap.Status == abi.GateEnded {
 			return 0
@@ -884,7 +1024,12 @@ func (o *Orchestrator) executeSeatTurn(
 			o.logf("warning: seat %s state at step %d truncated from %d to %d bytes", rs.actorID, basisStep, len(rawState), o.cfg.Prompt.MaxStateBytes)
 		}
 
-		notebook, _, _, _ := o.host.LatestNotebook(rs.actorID)
+		// Read latest notebook up to basisStep (never reading uncommitted or post-fork notes).
+		notebook, _, _, _ := o.host.LatestNotebookAtOrBefore(rs.actorID, basisStep)
+
+		// Target step being decided matches input_log.step (basisStep + 1),
+		// so `age fork --step N` cleanly drops telemetry and notes from step N+1!
+		targetStep := basisStep + 1
 
 		// Launch-unique request_id: <actor_id>-<launch_nonce>-s<basis_step>-a<attempt>
 		// Reused verbatim on idempotent transport retries of this exact attempt.
@@ -922,19 +1067,25 @@ func (o *Orchestrator) executeSeatTurn(
 			AcquireSlot: func(actx context.Context) (func(), error) {
 				return o.acquireSemaphore(actx, rs.backendName)
 			},
+			ArmSingleActionTurn: func() {
+				o.host.ArmSingleActionTurn(rs.actorID)
+			},
+			DisarmSingleActionTurn: func() {
+				o.host.DisarmSingleActionTurn(rs.actorID)
+			},
 			Log: o.opts.Log,
 		}
 
 		res, runErr := rs.runner.RunTurn(ctx, tc)
 
-		// Record telemetry rows (one per API/harness call, including retries and refusals).
-		o.recordTurnTelemetry(rs, basisStep, requestID, attempt, res)
+		// Record telemetry rows stamped with targetStep (matching input_log.step).
+		o.recordTurnTelemetry(rs, targetStep, requestID, attempt, res)
 
-		// Persist optional notebook update through the single SQLite writer.
+		// Persist optional notebook update stamped with targetStep through the single SQLite writer.
 		if res.NotebookUpdate != nil {
 			clamped := ClampNotebook(*res.NotebookUpdate, o.cfg.Prompt.NotebookMaxBytes)
 			if err := o.host.SaveNotebook(store.SeatNotebookRow{
-				Step:    basisStep,
+				Step:    targetStep,
 				ActorID: rs.actorID,
 				Content: clamped,
 			}); err != nil {
@@ -968,12 +1119,16 @@ func (o *Orchestrator) executeSeatTurn(
 			o.markSeatFailed(rs.actorID, promptStep, "timeout")
 			return 0
 		case OutcomeTransport:
-			// Reuse the exact same request_id for idempotent transport retries.
+			// Reuse the exact same request_id for idempotent transport retries,
+			// honoring Retry-After or exponential backoff so busy providers aren't hammered.
 			transportRetries++
 			prevError = res.ErrorDetail
 			if transportRetries > maxRetries {
 				o.logf("seat %s at step %d exhausted transport retries (%s)", rs.actorID, basisStep, res.ErrorKind)
 				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "transport"))
+				return 0
+			}
+			if !retryWait(ctx, transportRetries, res.RetryAfter) {
 				return 0
 			}
 			continue
@@ -999,15 +1154,18 @@ func (o *Orchestrator) recordTurnTelemetry(rs resolvedSeat, step uint64, request
 		calls = []CallMetrics{{ErrorKind: res.ErrorKind}}
 	}
 	for _, c := range calls {
-		cost := EstimateCostMicroUSD(
-			o.cfg.Pricing,
-			rs.model,
-			c.RespondingModel,
-			c.PromptTokens,
-			c.CachedTokens,
-			c.CacheWriteTokens,
-			c.CompletionTokens,
-		)
+		var cost *int64
+		if c.UsageKnown {
+			cost = EstimateCostMicroUSD(
+				o.cfg.Pricing,
+				rs.model,
+				c.RespondingModel,
+				c.PromptTokens,
+				c.CachedTokens,
+				c.CacheWriteTokens,
+				c.CompletionTokens,
+			)
+		}
 		if cost != nil {
 			o.costMicroUSD.Add(*cost)
 		}
