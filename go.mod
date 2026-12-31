@@ -2,7 +2,10 @@ module github.com/Zbot21/AGE
 
 go 1.27.5
 
-require modernc.org/sqlite v1.64.0
+require (
+	go.starlark.net v0.0.0-20261221180255-43101ead1d42
+	modernc.org/sqlite v1.64.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
