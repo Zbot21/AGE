@@ -97,8 +97,8 @@ tr.hidden-from { color: var(--veil); }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); align-content: start; }
 .cards .card { cursor: pointer; margin: 6px; border-top-width: 3px; }
 
-#causal { height: 42%; min-height: 170px; display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--line); }
-#causal .dag { flex: 1; min-height: 0; overflow: auto; }
+#causal { max-height: 42%; flex: none; display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--line); }
+#causal .dag { flex: 0 1 auto; min-height: 0; overflow: auto; }
 #causal svg { display: block; }
 #causal .node { cursor: pointer; }
 #causal .node rect { fill: var(--raised); stroke: var(--line); }
