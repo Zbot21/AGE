@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -296,6 +297,43 @@ func TestResumeOverTheNetwork(t *testing.T) {
 	if i < 0 {
 		t.Error("the resumed actor lost its model")
 	}
+}
+
+// An actor that the rules create in a run without any network players gets a token,
+// and another one after a resume.
+func TestSpawnedActorOverTheNetwork(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "scarred.db")
+	const heir = `token of heir_2, whom nobody plays yet \(role successor\): (\S+)`
+	p := launch(t, strings.NewReader(""), "run", "../../cartridges/scarred_world", "--seed", "3", "--db", db, "--http", "127.0.0.1:0",
+		"--actor", "asher:polity=bot:digger", "--actor", "brin:polity=bot:digger")
+	first := p.find(heir)
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGINT); err != nil { // the run listens for it
+		t.Fatal(err)
+	}
+	wantText(t, p.wait(0), "stopped at step", "continue with: age resume "+db)
+	age(t, 0, "", "replay", "--verify", db)
+
+	p = launch(t, strings.NewReader(""), "resume", db, "--http", "127.0.0.1:0", "--action-timeout", "1s")
+	c := &playtest.HTTP{T: t, URL: p.find(`HTTP at (\S+)`), Token: p.find(heir)}
+	if c.Token == first {
+		t.Error("the token outlived its run")
+	}
+	v := c.State() // attaches, and the world goes on
+	for n := 0; len(v.Affordances) == 0 && n < 1000; n++ {
+		time.Sleep(10 * time.Millisecond)
+		v = c.State()
+	}
+	for i := range 3 {
+		got := c.Act(fmt.Sprint(i), v.Step, "excavate", nil)
+		if got.Status != "committed" {
+			t.Fatal(got.Raw)
+		}
+		v = got.State
+	}
+	wantText(t, p.wait(0), "ended: the successors know what happened here")
+	age(t, 0, "", "replay", "--verify", db)
+	age(t, 0, "", "replay", "--verify", db, "--from-checkpoint")
+	wantText(t, age(t, 0, "", "inspect", db), "asher: polity", "retired", "heir_2: successor", "driver token")
 }
 
 func TestNetworkUsage(t *testing.T) {

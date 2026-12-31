@@ -161,6 +161,9 @@ func (o *Overlay) Dirty() abi.DirtySet {
 	}
 }
 
+// DirtyActors is Dirty().ActorIDs alone.
+func (o *Overlay) DirtyActors() []string { return sortedIDs(o.dirtyActors) }
+
 func sortedIDs[V any](m map[string]V) []string {
 	ids := make([]string, 0, len(m))
 	for id := range m {

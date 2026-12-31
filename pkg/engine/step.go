@@ -544,6 +544,16 @@ func (r *run) commit() error {
 	for _, s := range r.settled {
 		settled[s.in] = true
 	}
+	// What a retired actor still wanted can never run, and must not stand in the
+	// way of whoever plays the actor if it is spawned again.
+	for _, id := range r.ov.DirtyActors() {
+		if in := e.pendingBy[id]; in != nil && !settled[in] {
+			if a, ok := r.ov.GetActor(id); !ok || !a.Active {
+				r.settle(in, store.StatusDropped, "actor_retired", "the actor was retired before its action could run")
+				settled[in] = true
+			}
+		}
+	}
 	var pending []*input
 	var requests []abi.ActionRequest
 	for i, in := range e.pending {
