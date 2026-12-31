@@ -30,7 +30,8 @@ import (
 const Version = "v0.0.0-20261221180255-43101ead1d42+age.2"
 
 const (
-	mainFile = "cartridge.star"
+	mainFile  = "cartridge.star"
+	rulesFile = "rules.md" // optional, for the actors to read
 
 	// Execution budgets, in Starlark computation steps. They belong to the
 	// bundle, never to the host, so that a replay stops where the run did.
@@ -55,8 +56,8 @@ func LoadDir(dir string, config map[string]abi.Value) (engine.Cartridge, error) 
 	return LoadFS(os.DirFS(dir), config)
 }
 
-// LoadFS loads the cartridge at the root of fsys. Only .star files are read,
-// all of them now: nothing is opened once the cartridge runs.
+// LoadFS loads the cartridge at the root of fsys. Only .star files and rules.md
+// are read, all of them now: nothing is opened once the cartridge runs.
 func LoadFS(fsys fs.FS, config map[string]abi.Value) (engine.Cartridge, error) {
 	files := map[string]abi.Value{}
 	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
@@ -73,7 +74,14 @@ func LoadFS(fsys fs.FS, config map[string]abi.Value) (engine.Cartridge, error) {
 	if err != nil {
 		return engine.Cartridge{}, fmt.Errorf("starlark: reading cartridge: %w", err)
 	}
-	bundle := abi.Map(map[string]abi.Value{"files": abi.Map(files), "config": abi.Map(config)})
+	parts := map[string]abi.Value{"files": abi.Map(files), "config": abi.Map(config)}
+	rules, err := fs.ReadFile(fsys, rulesFile)
+	if err == nil {
+		parts["rules"] = abi.Str(string(rules))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return engine.Cartridge{}, fmt.Errorf("starlark: reading cartridge: %w", err)
+	}
+	bundle := abi.Map(parts)
 	if err := bundle.Validate(); err != nil {
 		return engine.Cartridge{}, fmt.Errorf("starlark: %w", err)
 	}
@@ -81,13 +89,13 @@ func LoadFS(fsys fs.FS, config map[string]abi.Value) (engine.Cartridge, error) {
 	if err != nil {
 		return engine.Cartridge{}, err
 	}
-	return engine.Cartridge{Runtime: rt, Bundle: abi.AppendValue(nil, bundle), StarlarkVersion: Version}, nil
+	return engine.Cartridge{Runtime: rt, Bundle: abi.AppendValue(nil, bundle), StarlarkVersion: Version, Rules: string(rules)}, nil
 }
 
 // Load is the engine.Loader for bundles made by LoadDir and LoadFS. It uses only
 // the sources in the bundle, never the library of this binary.
 func Load(bundle []byte) (engine.Cartridge, error) {
-	files, config, err := openBundle(bundle)
+	files, config, rules, err := openBundle(bundle)
 	if err != nil {
 		return engine.Cartridge{}, err
 	}
@@ -95,31 +103,31 @@ func Load(bundle []byte) (engine.Cartridge, error) {
 	if err != nil {
 		return engine.Cartridge{}, err
 	}
-	return engine.Cartridge{Runtime: rt, Bundle: bundle, StarlarkVersion: Version}, nil
+	return engine.Cartridge{Runtime: rt, Bundle: bundle, StarlarkVersion: Version, Rules: rules}, nil
 }
 
 // Config returns the config a bundle was made with, so that a run can be
 // upgraded to new sources under its old config.
 func Config(bundle []byte) (map[string]abi.Value, error) {
-	_, config, err := openBundle(bundle)
+	_, config, _, err := openBundle(bundle)
 	return config, err
 }
 
-func openBundle(bundle []byte) (files, config map[string]abi.Value, err error) {
+func openBundle(bundle []byte) (files, config map[string]abi.Value, rules string, err error) {
 	v, err := abi.DecodeValue(bundle)
 	if err != nil {
-		return nil, nil, fmt.Errorf("starlark: bad bundle: %w", err)
+		return nil, nil, "", fmt.Errorf("starlark: bad bundle: %w", err)
 	}
 	f, c := v.Map["files"], v.Map["config"]
 	if f.Kind != abi.ValMap || c.Kind != abi.ValMap {
-		return nil, nil, errors.New("starlark: bad bundle: want files and config")
+		return nil, nil, "", errors.New("starlark: bad bundle: want files and config")
 	}
 	for name, src := range f.Map {
 		if src.Kind != abi.ValString {
-			return nil, nil, fmt.Errorf("starlark: bad bundle: %s is not text", name)
+			return nil, nil, "", fmt.Errorf("starlark: bad bundle: %s is not text", name)
 		}
 	}
-	return f.Map, c.Map, nil
+	return f.Map, c.Map, v.Map["rules"].String, nil
 }
 
 // execute runs the modules of a cartridge and returns what it declared. Library

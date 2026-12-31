@@ -2,12 +2,14 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,16 +24,29 @@ import (
 const usage = `age runs deterministic simulations from cartridges.
 
   age run <cartridge_dir> --seed N [--db path | --memory-only] [--flush-every N]
-          [--checkpoint-every N] --actor <id>:<role>=<driver> ...
+          [--checkpoint-every N] --actor <id>:<role>=<driver> ... [network flags]
   age resume <db> [--cartridge <dir>] [--actor <id>:<role>=<driver> ...]
-          [--flush-every N] [--checkpoint-every N]
+          [--flush-every N] [--checkpoint-every N] [network flags]
   age replay --verify <db> [--from-checkpoint]
   age fork <db> --step N --out <new_db> [--note "..."]
   age inspect <db>
 
-Drivers: cli (a person at this terminal), bot:<name> (a bot of the cartridge).
+Drivers: cli (a person at this terminal), bot:<name> (a bot of the cartridge),
+mcp-stdio (one MCP client, over standard input and output) and
+token:<bearer_token> (a client that sends this token over MCP or HTTP). The last
+two take ",model=<model_id>", which is noted in the save file.
+
+Network flags of run and resume:
+  --mcp-http <addr>        serve MCP (Streamable HTTP) to token actors
+  --http <addr>            serve the HTTP and SSE API to token actors
+  --action-timeout <dur>   how long a call waits for the others (30s)
+  --mcp-dynamic-enums      put the legal choices of the moment in the tool schemas
+  --require-rationale      refuse actions that do not say why
+  --record-views           save every view an actor is shown
+
 run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
-resume seats every actor as before, except those named by --actor.
+resume seats every actor as before, except those named by --actor. Tokens are not
+saved: an actor who played with one gets a new token, which resume prints.
 `
 
 const defaultCheckpointEvery = 100
@@ -45,9 +60,13 @@ func usagef(format string, a ...any) error {
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 
+// command gets the arguments after its name. errOut is for what must not mix
+// with the results.
+type command func(args []string, in io.Reader, out, errOut io.Writer) error
+
 // run executes one command: 0 is success, 1 a failure, 2 a usage error.
 func run(args []string, in io.Reader, out, errOut io.Writer) int {
-	commands := map[string]func([]string, io.Reader, io.Writer) error{
+	commands := map[string]command{
 		"run": runCmd, "resume": resumeCmd, "replay": replayCmd, "fork": forkCmd, "inspect": inspectCmd,
 	}
 	if len(args) == 0 || commands[args[0]] == nil {
@@ -58,7 +77,8 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		fmt.Fprint(errOut, usage)
 		return 2
 	}
-	err := commands[args[0]](args[1:], in, out)
+	out, errOut = &shared{w: out}, &shared{w: errOut}
+	err := commands[args[0]](args[1:], in, out, errOut)
 	switch {
 	case err == nil:
 		return 0
@@ -73,6 +93,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	return 1
 }
 
+// secret finds a bearer token where package flag quotes a bad --actor.
+var secret = regexp.MustCompile(`=token:[^"]*`)
+
 // parse reads flags placed before or after the one positional argument.
 func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
 	fs.SetOutput(io.Discard)
@@ -81,7 +104,7 @@ func parse(fs *flag.FlagSet, args []string, what string) (string, error) {
 		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
 			return "", err
 		} else if err != nil {
-			return "", usagef("%v", err)
+			return "", usagef("%s", secret.ReplaceAllString(err.Error(), "=token:..."))
 		}
 		if fs.NArg() == 0 {
 			break
@@ -108,7 +131,7 @@ func (s *seatsFlag) Set(v string) error {
 	return err
 }
 
-func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
+func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	seed := fs.Uint64("seed", 0, "")
 	db := fs.String("db", "", "")
@@ -117,6 +140,7 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
+	net := networkFlags(fs)
 	dir, err := parse(fs, args, "cartridge directory")
 	if err != nil {
 		return err
@@ -131,6 +155,9 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 	case *flush < 1:
 		return usagef("--flush-every must be at least 1")
 	}
+	if err := net.check(seats); err != nil {
+		return err
+	}
 	cart, err := starlark.LoadDir(dir, nil)
 	if err != nil {
 		return err
@@ -143,7 +170,11 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 		return err
 	}
 
-	opts := engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint}
+	if err := net.listen(); err != nil { // before there is a save file
+		return err
+	}
+	defer net.close()
+	opts := engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, RecordViews: net.recordViews && !*memory}
 	meta := store.Meta{WorldSeed: *seed}
 	var b store.Backend
 	if *memory {
@@ -165,6 +196,9 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 		b = file
 	}
 	e, err := engine.New(b, cart, actors, opts)
+	if err == nil {
+		err = net.open(e, seats, errOut)
+	}
 	if err != nil {
 		err = errors.Join(err, b.Close())
 		if !*memory { // nothing in it can be resumed
@@ -175,14 +209,14 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, b.Close()) }()
-	return play(e, seats, *db, in, out)
+	return play(e, seats, *db, net, in, out, errOut)
 }
 
 // play connects the seats, runs the engine and reports how it stopped.
-func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Writer) (err error) {
+func play(e *engine.Engine, seats []cli.Seat, db string, net *network, in io.Reader, out, errOut io.Writer) (err error) {
 	defer func() { err = errors.Join(err, e.Close()) }()
 	if len(seats) > 0 { // nobody connects to a run that has ended
-		v, err := e.View(seats[0].ActorID)
+		v, err := e.Peek(seats[0].ActorID)
 		if err != nil {
 			return err
 		}
@@ -192,8 +226,20 @@ func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Wr
 			}
 		}
 	}
-	term := cli.NewTerminal(in, out)
-	rep, err := cli.Play(e, seats, term)
+	human := out
+	if net.stdio != "" { // standard output belongs to the protocol
+		human = errOut
+	}
+	var rep engine.StepReport
+	term := cli.NewTerminal(in, human)
+	if net.host == nil {
+		term.NeedRationale = net.requireRationale
+		rep, err = cli.Play(e, seats, term)
+	} else {
+		defer net.host.Close()
+		rep, term, err = net.serve(e, seats, in, out, human)
+		defer net.linger(human)
+	}
 	if e.Err() == nil && rep.Status != abi.GateEnded {
 		if derr := cli.Disconnect(e, seats); derr != nil {
 			return errors.Join(err, derr)
@@ -202,11 +248,11 @@ func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Wr
 	last := e.Last()
 	switch {
 	case errors.Is(err, cli.ErrQuit):
-		fmt.Fprintf(out, "stopped at step %d, time %d", last.Step, last.Time)
+		text := fmt.Sprintf("stopped at step %d, time %d", last.Step, last.Time)
 		if db != "" {
-			fmt.Fprintf(out, "; continue with: age resume %s", db)
+			text += "; continue with: age resume " + db
 		}
-		fmt.Fprintln(out)
+		fmt.Fprintln(human, text)
 		return nil
 	case err != nil:
 		return err
@@ -214,20 +260,21 @@ func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Wr
 	if err := term.Finish(e, seats); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "ended: %s\nstep %d, time %d\nstate_hash  %s\nevents_hash %s\n", rep.EndReason, last.Step, last.Time, last.StateHash, last.EventsHash)
+	fmt.Fprintf(human, "ended: %s\nstep %d, time %d\nstate_hash  %s\nevents_hash %s\n", rep.EndReason, last.Step, last.Time, last.StateHash, last.EventsHash)
 	if db != "" {
-		fmt.Fprintf(out, "saved in %s\n", db)
+		fmt.Fprintf(human, "saved in %s\n", db)
 	}
 	return nil
 }
 
-func resumeCmd(args []string, in io.Reader, out io.Writer) (err error) {
+func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	dir := fs.String("cartridge", "", "")
 	flush := fs.Int("flush-every", 1, "")
 	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
+	net := networkFlags(fs)
 	db, err := parse(fs, args, "save file")
 	if err != nil {
 		return err
@@ -264,26 +311,53 @@ func resumeCmd(args []string, in io.Reader, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint})
+	actors, err := b.Actors()
 	if err != nil {
 		return err
 	}
-	for _, a := range e.Actors() {
+	fresh := []cli.Seat{} // with a new token
+	for _, a := range actors {
 		named := slices.ContainsFunc(seats, func(s cli.Seat) bool { return s.ActorID == a.ActorID })
-		if d := drivers[a.ActorID]; d != "" && a.Active && !named {
-			seats = append(seats, cli.Seat{ActorID: a.ActorID, Role: a.Role, Driver: d})
+		if s := drivers[a.ActorID]; s.Driver != "" && a.Active && !named {
+			s.Role = a.Role
+			if s.Driver == cli.DriverToken {
+				s.Token = rand.Text()
+				fresh = append(fresh, s)
+			}
+			seats = append(seats, s)
 		}
 	}
+	if err := net.check(seats); err != nil {
+		return err
+	}
+	if err := net.listen(); err != nil {
+		return err
+	}
+	defer net.close()
+	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, RecordViews: net.recordViews})
+	if err != nil {
+		return err
+	}
+	if err := net.open(e, seats, errOut); err != nil {
+		return errors.Join(err, e.Close())
+	}
+	human := out
+	if net.stdio != "" {
+		human = errOut
+	}
 	last := e.Last()
-	fmt.Fprintf(out, "resumed at step %d, time %d\n", last.Step, last.Time)
-	return play(e, seats, db, in, out)
+	fmt.Fprintf(human, "resumed at step %d, time %d\n", last.Step, last.Time)
+	for _, s := range fresh {
+		fmt.Fprintf(human, "new token of %s: %s\n", s.ActorID, s.Token)
+	}
+	return play(e, seats, db, net, in, out, errOut)
 }
 
 func openForReading(db string) (*store.SQLite, error) {
 	return store.OpenSQLite(db, store.SQLiteOptions{ReadOnly: true})
 }
 
-func replayCmd(args []string, _ io.Reader, out io.Writer) (err error) {
+func replayCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	verify := fs.Bool("verify", false, "")
 	fromCheckpoint := fs.Bool("from-checkpoint", false, "")
@@ -316,7 +390,7 @@ func replayCmd(args []string, _ io.Reader, out io.Writer) (err error) {
 	return nil
 }
 
-func forkCmd(args []string, _ io.Reader, out io.Writer) error {
+func forkCmd(args []string, _ io.Reader, out, _ io.Writer) error {
 	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
 	step := fs.Uint64("step", 0, "")
 	to := fs.String("out", "", "")
@@ -335,7 +409,7 @@ func forkCmd(args []string, _ io.Reader, out io.Writer) error {
 	return nil
 }
 
-func inspectCmd(args []string, _ io.Reader, out io.Writer) (err error) {
+func inspectCmd(args []string, _ io.Reader, out, _ io.Writer) (err error) {
 	db, err := parse(flag.NewFlagSet("inspect", flag.ContinueOnError), args, "save file")
 	if err != nil {
 		return err
@@ -409,8 +483,11 @@ func inspectCmd(args []string, _ io.Reader, out io.Writer) (err error) {
 		if a.EntityID != "" {
 			fmt.Fprintf(out, ", entity %s", a.EntityID)
 		}
-		if d := drivers[a.ActorID]; d != "" {
-			fmt.Fprintf(out, ", driver %s", d)
+		if d := drivers[a.ActorID]; d.Driver != "" {
+			fmt.Fprintf(out, ", driver %s", d.Driver)
+			if d.Model != "" {
+				fmt.Fprintf(out, ", model %s", strconv.Quote(d.Model))
+			}
 		}
 		if !a.Active {
 			fmt.Fprint(out, ", retired")

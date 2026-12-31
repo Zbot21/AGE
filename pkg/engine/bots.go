@@ -24,6 +24,27 @@ const ModelDefault = "engine:default_action"
 func (e *Engine) RunBot(actorID, bot string) (Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.runBot(actorID, bot)
+}
+
+// RunBotIfAbsent is RunBot if the actor is still in Absent, for drivers that
+// share the engine with others: a step or an action may have come between their
+// two calls. called is false if nothing was asked of the bot.
+func (e *Engine) RunBotIfAbsent(actorID, bot string) (res Result, called bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return res, false, e.err
+	}
+	absent, err := e.absent()
+	if err != nil || !slices.Contains(absent, actorID) {
+		return res, false, err
+	}
+	res, err = e.runBot(actorID, bot)
+	return res, true, err
+}
+
+func (e *Engine) runBot(actorID, bot string) (Result, error) {
 	if e.err != nil {
 		return Result{}, e.err
 	}
@@ -90,6 +111,24 @@ func (e *Engine) Actors() []abi.ActorRecord {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return store.NewOverlay(e.graph).Actors()
+}
+
+// Actor returns one actor record.
+func (e *Engine) Actor(id string) (abi.ActorRecord, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a, ok := store.NewOverlay(e.graph).GetActor(id)
+	if !ok {
+		return abi.ActorRecord{}, false
+	}
+	return *a, true
+}
+
+// Rules returns the rulebook of the cartridge in effect, or "".
+func (e *Engine) Rules() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cart.Rules
 }
 
 // Verbs returns the verbs a role may ever use.

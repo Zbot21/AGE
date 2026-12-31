@@ -665,3 +665,21 @@ func TestSharedRuntime(t *testing.T) {
 		}
 	}
 }
+
+// The rulebook travels in the bundle, and only a cartridge that has one is
+// changed by it.
+func TestRulebook(t *testing.T) {
+	src := map[string]string{"cartridge.star": `cartridge(name = "m", version = "1", check_gate = lambda w, p, c: gate.wait({}), project_view = lambda ctx, w: lens.view())`}
+	plain, err := LoadFS(files(src), nil)
+	if err != nil || plain.Rules != "" || strings.Contains(string(plain.Bundle), "rules") {
+		t.Fatalf("%q %v", plain.Rules, err)
+	}
+	src["rules.md"] = "# Rules\n"
+	c, err := LoadFS(files(src), nil)
+	if err != nil || c.Rules != "# Rules\n" || c.Hash() == plain.Hash() {
+		t.Fatalf("%q %v", c.Rules, err)
+	}
+	if again, err := Load(c.Bundle); err != nil || again.Rules != c.Rules {
+		t.Errorf("%q %v", again.Rules, err)
+	}
+}

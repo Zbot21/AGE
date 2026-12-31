@@ -160,6 +160,27 @@ type ActorEvent struct {
 	Payload  map[string]abi.Value `json:"payload"`
 }
 
+// ViewRow is the snapshot an actor was served at one step, as canonical JSON,
+// and its SHA-256. Observer metadata: never hashed into the world or replayed.
+type ViewRow struct {
+	Step     uint64
+	ActorID  string
+	Hash     []byte
+	Snapshot []byte
+	// Replace supersedes the row for the same step and actor. Without it that row
+	// stays if the log has an action based on it.
+	Replace bool
+}
+
+// ReadRow is one read-only query an actor made. Observer metadata.
+type ReadRow struct {
+	Step       uint64
+	ActorID    string
+	URI        string // without the query
+	Query      string // JSON object
+	ResultHash []byte // SHA-256 of the response body
+}
+
 // Checkpoint is a compressed full-state snapshot.
 type Checkpoint struct {
 	Step      uint64
@@ -179,6 +200,8 @@ type Commit struct {
 	Audit       []AuditRow
 	Versions    []CartridgeVersion
 	Checkpoint  *Checkpoint
+	Views       []ViewRow // observer metadata, ignored by --memory-only
+	Reads       []ReadRow // observer metadata, ignored by --memory-only
 }
 
 // State is a complete world as of one committed step.
@@ -202,6 +225,15 @@ type Backend interface {
 	Audit(from, to uint64) ([]AuditRow, error)
 	Events(from, to uint64) ([]EventRow, error)
 	Chronicle(scopes []string, sinceSeq uint64, limit int) ([]ActorEvent, error)
+	// ChronicleSeqAt returns how many events in the scopes were emitted up to
+	// and including step: the sinceSeq from which Chronicle continues after it.
+	ChronicleSeqAt(scopes []string, step uint64) (uint64, error)
+	// VisibleEvents returns events of the given types in the scopes, in order,
+	// after a cursor (0 at first), and the cursor of the last one. Neither the
+	// cursor nor the raw rows may be shown to an actor.
+	VisibleEvents(scopes, types []string, after uint64, limit int) ([]EventRow, uint64, error)
+	ActorViews(from, to uint64) ([]ViewRow, error)    // by step range
+	ResourceReads(from, to uint64) ([]ReadRow, error) // by step range
 	CheckpointSteps() ([]uint64, error)
 	Checkpoint(step uint64) (*Checkpoint, error)
 	LoadState() (*State, error)

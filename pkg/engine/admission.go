@@ -99,10 +99,14 @@ func (e *Engine) results(reqs []abi.ActionRequest) ([]Result, error) {
 func (e *Engine) Control(c abi.ControlInput) (Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.control(c, "")
+}
+
+func (e *Engine) control(c abi.ControlInput, model string) (Result, error) {
 	if e.err != nil {
 		return Result{}, e.err
 	}
-	for _, s := range []string{c.ControlID, c.Kind, c.ActorID} {
+	for _, s := range []string{c.ControlID, c.Kind, c.ActorID, model} {
 		if !utf8.ValidString(s) {
 			return Result{}, ErrMalformed
 		}
@@ -111,11 +115,43 @@ func (e *Engine) Control(c abi.ControlInput) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	e.phase(1)
-	res, _, err := e.admitControl(c)
+	res, _, err := e.admitControl(c, model)
 	if err != nil {
 		return res, err
 	}
 	return res, e.flush()
+}
+
+// ControlAndRun is Control followed by at most one step, which consumes the
+// control if the gate can run now. The result is then committed, else pending.
+func (e *Engine) ControlAndRun(c abi.ControlInput) (Result, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	res, err := e.control(c, "")
+	if err != nil || res.Status != store.StatusPending {
+		return res, err
+	}
+	rep, err := e.step()
+	if err == nil && rep.Committed {
+		res = Result{Status: store.StatusCommitted, Step: rep.Row.Step, Time: rep.Row.Time}
+		err = e.flush()
+	}
+	return res, err
+}
+
+// Connect logs that an actor's driver is present. model is the actor's
+// configured model_id; it goes to the log's observer column, never to the gate.
+func (e *Engine) Connect(actorID, driver, model string) (Result, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.control(abi.ControlInput{Kind: "connect", ActorID: actorID, Payload: map[string]abi.Value{"driver": abi.Str(driver)}}, model)
+}
+
+// Lookup returns the current result of an action by its idempotency key.
+func (e *Engine) Lookup(actorID, requestID string) (Result, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lookup(reqKey{actorID, requestID})
 }
 
 func checkRequest(r *abi.ActionRequest) error {
@@ -379,9 +415,9 @@ func (e *Engine) checkArgs(spec *abi.VerbSpec, req *abi.ActionRequest, w *world)
 // admitControl logs a control input. Connection events take effect at once, so
 // the next gate sees them through ConnectedActors. defaults are the actions that
 // a force_advance_step logged for absent actors.
-func (e *Engine) admitControl(c abi.ControlInput) (res Result, defaults []*input, err error) {
+func (e *Engine) admitControl(c abi.ControlInput, model string) (res Result, defaults []*input, err error) {
 	row := store.InputRow{RequestID: c.ControlID, ActorID: c.ActorID, Kind: store.KindControl, Verb: c.Kind,
-		Args: c.Payload, Status: store.StatusPending}
+		Args: c.Payload, Status: store.StatusPending, ModelID: model}
 	bad := ""
 	switch c.Kind {
 	case "advance", "force_advance_step":

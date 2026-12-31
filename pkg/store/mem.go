@@ -146,6 +146,30 @@ func (m *Mem) Chronicle(scopes []string, since uint64, limit int) ([]ActorEvent,
 	return out, nil
 }
 
+func (m *Mem) ChronicleSeqAt(scopes []string, step uint64) (n uint64, err error) {
+	for i := range m.events {
+		if m.events[i].Step <= step && visible(&m.events[i].Event, scopes) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Mem) VisibleEvents(scopes, types []string, after uint64, limit int) ([]EventRow, uint64, error) {
+	var out []EventRow
+	for i := after; i < uint64(len(m.events)) && len(out) < limit; i++ {
+		if ev := &m.events[i].Event; slices.Contains(types, ev.Type) && visible(ev, scopes) {
+			out, after = append(out, m.events[i]), i+1
+		}
+	}
+	return out, after, nil
+}
+
+// Views and reads are not recorded in memory.
+
+func (m *Mem) ActorViews(uint64, uint64) ([]ViewRow, error)    { return nil, nil }
+func (m *Mem) ResourceReads(uint64, uint64) ([]ReadRow, error) { return nil, nil }
+
 func actorEvent(seq uint64, r *EventRow) ActorEvent {
 	return ActorEvent{Seq: seq, Step: r.Step, Time: r.Time, EventID: r.Event.EventID, Type: r.Event.Type,
 		Salience: r.Event.Salience, CausedBy: r.Event.CausedBy, Payload: r.Event.Payload}

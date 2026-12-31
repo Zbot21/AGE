@@ -22,18 +22,22 @@ const modelCLI = "human:cli"
 // Terminal shows people their actors' views and reads their choices. Everything
 // it shows about the world comes from Engine.View and Engine.Chronicle.
 type Terminal struct {
+	NeedRationale bool // insist on a reason for every action
+
 	in      *bufio.Scanner
 	out     io.Writer
 	session string            // makes request IDs unique across resumes
 	n       int               // requests made
 	seen    map[string]uint64 // last chronicle seq shown, by actor and role: a new role renumbers it
+	shown   map[string]uint64 // step of the view last shown, by actor
+	stuck   bool              // the last turn ended because there was nothing to choose from
 }
 
 // NewTerminal returns a terminal over a pair of streams.
 func NewTerminal(in io.Reader, out io.Writer) *Terminal {
 	var id [4]byte
 	rand.Read(id[:])
-	return &Terminal{in: bufio.NewScanner(in), out: out, session: hex.EncodeToString(id[:]), seen: map[string]uint64{}}
+	return &Terminal{in: bufio.NewScanner(in), out: out, session: hex.EncodeToString(id[:]), seen: map[string]uint64{}, shown: map[string]uint64{}}
 }
 
 func (t *Terminal) printf(format string, a ...any) { fmt.Fprintf(t.out, format, a...) }
@@ -59,12 +63,14 @@ func (t *Terminal) turn(e *engine.Engine, s Seat) error {
 		if err != nil {
 			return err
 		}
+		t.shown[s.ActorID] = view.Step
 		t.printf("\n=== %s (%s) | step %d, time %d ===\n", s.ActorID, s.Role, view.Step, view.Time)
 		if err := t.news(e, s); err != nil {
 			return err
 		}
 		t.printf("%s", Render(view))
-		if len(view.Affordances) == 0 && s.Role != roleDM {
+		t.stuck = len(view.Affordances) == 0 && s.Role != roleDM
+		if t.stuck {
 			return nil
 		}
 		again, err := t.choose(e, s, view)
@@ -119,9 +125,14 @@ func (t *Terminal) choose(e *engine.Engine, s Seat, view abi.StateSnapshot) (aga
 			args[p.Name] = v
 		}
 	}
-	why, err := t.ask(s.ActorID + "> why (optional, private): ")
-	if err != nil {
-		return false, err
+	why, prompt := "", s.ActorID+"> why (optional, private): "
+	if t.NeedRationale {
+		prompt = s.ActorID + "> why (private): "
+	}
+	for asked := false; !asked || (why == "" && t.NeedRationale); asked = true {
+		if why, err = t.ask(prompt); err != nil {
+			return false, err
+		}
 	}
 
 	t.n++

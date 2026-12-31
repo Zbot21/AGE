@@ -1,15 +1,19 @@
 # AGE: Agentic Game Engine
 
 A headless, deterministic engine for multi-agent, asymmetric and zero-player
-simulations. Pure Go, no CGO. This is Milestone 3 of spec v0.3.1 (with the v0.3.2
-hooks and the messages library from its Tab 2): the core engine, the Starlark
-cartridge runtime, the `age` command and a full example cartridge.
+simulations. Pure Go, no CGO. This is Milestone 4 of spec v0.3.1 (with the v0.3.2
+hooks, the messages library and the story records from its Tab 2): the core engine,
+the Starlark cartridge runtime, the `age` command, a full example cartridge, and
+play over MCP and HTTP.
 
 - `pkg/abi`: typed values (no floats), the canonical binary codec, and the `Runtime` interface a cartridge implements
 - `pkg/store`: in-memory world graph with a copy-on-write overlay, the `AGE_MERKLE16_V1` state hash, and SQLite or in-memory save files
 - `pkg/engine`: the sequential step pipeline, plus resume, verify and fork
 - `pkg/runtime/starlark`: loads cartridges and runs them behind a lazy, read-only world
 - `pkg/transport/cli`: seats people at the terminal and cartridge bots at a run's actors
+- `pkg/transport/mcp`: compiles a cartridge's verbs into MCP tools and an actor's lens into resources
+- `pkg/transport/http`: the same run as a JSON API with server-sent events
+- `pkg/transport/host`: what those two share: who is calling, the action contract, and the loop that runs steps
 - `cmd/age`: the command line
 - `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
 - `cartridges/scale_grid`: 100 foragers on 1k to 100k tiles, for benchmarks
@@ -42,10 +46,57 @@ with `--cartridge` keeps the config of the run and is refused when a queued even
 a hook the new cartridge lacks. `replay --verify` refuses to run under another engine
 or Starlark version than the run was recorded with.
 
+## Playing over the network
+
+```sh
+./age run cartridges/monbattle --seed 42 --db match.sqlite \
+    --mcp-http 127.0.0.1:8080 --http 127.0.0.1:8081 \
+    --actor p1:player=token:SECRET1,model=some-model --actor p2:player=bot:greedy \
+    --actor ref:dm=token:SECRET2 --actor eve:spectator=token:SECRET3
+```
+
+An actor with `token:<bearer_token>` acts through whatever sends that token, over
+either listener. `mcp-stdio` instead binds one actor to an MCP client on standard input
+and output; everything else is then printed to standard error. `cli` and `bot:` actors
+can play in the same run (`cli` not beside `mcp-stdio`). A run stops when a person at
+the terminal quits, when the stdio client leaves, or on Ctrl-C, and can be resumed. When
+it ends, the servers stay up for one `--action-timeout`, so that everybody can see how.
+
+The servers speak plain HTTP, so tokens cross the wire unencrypted. Listen on localhost,
+or put a proxy with TLS in front. Tokens are not saved: `age resume` prints new ones for
+actors not named by `--actor`.
+
+Every verb of the actor's role is an MCP tool, and the list stays the same from turn to
+turn. An action carries a `request_id` and, as `basis_step`, the step of the state it was
+decided on. The call blocks until the action is settled, for at most `--action-timeout`
+(30s), and returns `status`, the actor's `state`, the `chronicle` since `basis_step` and
+the `affordances`. A repeated `request_id` acts only once and gets the original outcome.
+After `pending`, repeat the call or use `wait_for_turn(since_step)`.
+
+| MCP | HTTP | |
+| :-- | :-- | :-- |
+| tool `<verb>` | `POST /v1/actions` `{request_id, basis_step, verb, args, rationale}` | act |
+| | `POST /v1/controls` `{control_id, kind}` | `force_advance_step` or `advance`, for a `dm` only |
+| tool `wait_for_turn` | `GET /v1/events` (SSE) | wait for a step that concerns the actor |
+| `age://view/state` | `GET /v1/view/state` | what the actor sees and may do |
+| `age://view/chronicle?since_seq=N` | `GET /v1/view/chronicle?since_seq=N` | what the actor saw happen |
+| `age://cartridge/rules` | `GET /v1/cartridge/rules` | `rules.md` of the cartridge |
+| tool `read_channel`, `age://view/channel/{id}?after_seq=N&limit=K` | | messages of a channel, however old, if the cartridge has channels |
+
+`--mcp-dynamic-enums` puts the legal choices of the moment into the tool schemas and
+announces each change, at the price of the clients' prompt caches.
+
+For the story of a run, `input_log` notes with every action its `rationale` (which
+`--require-rationale` insists on), the `model=` of its actor, and a hash of the view the
+actor had been served at `basis_step`. With `--record-views` those views themselves are
+saved in `actor_views`, compressed with zstd, and reads of the chronicle and of channels
+in `actor_resource_reads`. No player sees any of it, and it does not change the run.
+
 ## Writing a cartridge
 
 `cartridge.star` calls `cartridge(...)` once, with keyword arguments. Other files
-are reached with relative `load(...)`. There is no `print`, `math`, clock or file access.
+are reached with relative `load(...)`. A `rules.md` beside it is the rulebook that
+players can read. There is no `print`, `math`, clock or file access.
 
 | Argument | Function | Returns |
 | :-- | :-- | :-- |

@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	_ "modernc.org/sqlite" // pure-Go driver
@@ -64,7 +67,31 @@ CREATE TABLE chronicle_events (
 CREATE INDEX chronicle_events_salience ON chronicle_events (salience DESC, step ASC);
 CREATE INDEX chronicle_events_step ON chronicle_events (step);
 CREATE TABLE chronicle_scopes (scope TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (scope, seq)) WITHOUT ROWID;
+` + observerSchema
+
+// observerSchema holds what --record-views writes. It is also run on opening a
+// save file made before these tables existed.
+const observerSchema = `
+CREATE TABLE IF NOT EXISTS actor_views (
+	step INTEGER NOT NULL, actor_id TEXT NOT NULL, view_hash BLOB NOT NULL, snapshot_zstd BLOB NOT NULL,
+	PRIMARY KEY (step, actor_id));
+CREATE TABLE IF NOT EXISTS actor_resource_reads (
+	id INTEGER PRIMARY KEY, step INTEGER NOT NULL, actor_id TEXT NOT NULL, resource_uri TEXT NOT NULL,
+	query_json TEXT NOT NULL, result_hash BLOB NOT NULL);
 `
+
+// The codecs of actor_views.snapshot_zstd. Both are safe for concurrent use.
+var (
+	zstdEncoder = sync.OnceValue(func() *zstd.Encoder { return must(zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))) })
+	zstdDecoder = sync.OnceValue(func() *zstd.Decoder { return must(zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))) })
+)
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err) // the options are constants
+	}
+	return v
+}
 
 // SQLiteOptions tunes how a save file is opened.
 type SQLiteOptions struct {
@@ -130,6 +157,9 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 	m, err := s.Meta()
 	if err == nil && m.HashVersion != HashVersion {
 		err = fmt.Errorf("store: save file uses hash version %q, this binary uses %q", m.HashVersion, HashVersion)
+	}
+	if err == nil && !opts.ReadOnly {
+		_, err = s.db.Exec(observerSchema)
 	}
 	if err == nil {
 		err = s.loadFilter()
@@ -294,6 +324,21 @@ func (w *writer) commit(c *Commit) {
 		}
 		w.exec(`INSERT INTO engine_audit_log (step, kind, batch_id, actor_id, mutations, events, detail)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), r.Kind, r.BatchID, r.ActorID, muts, evs, r.Detail)
+	}
+	for i := range c.Views {
+		v := &c.Views[i]
+		onConflict := `ON CONFLICT (step, actor_id) DO UPDATE SET view_hash = excluded.view_hash, snapshot_zstd = excluded.snapshot_zstd`
+		if !v.Replace { // the row is from before the run was resumed or forked
+			onConflict += ` WHERE NOT EXISTS (SELECT 1 FROM input_log i WHERE i.actor_id = excluded.actor_id AND i.request_id <> ''
+				AND i.kind IN ('action', 'bot_action') AND i.basis_step = excluded.step AND i.observed_view_hash = actor_views.view_hash)`
+		}
+		w.exec(`INSERT INTO actor_views VALUES (?, ?, ?, ?) `+onConflict,
+			int64(v.Step), v.ActorID, v.Hash, zstdEncoder().EncodeAll(v.Snapshot, nil))
+	}
+	for i := range c.Reads {
+		r := &c.Reads[i]
+		w.exec(`INSERT INTO actor_resource_reads (step, actor_id, resource_uri, query_json, result_hash) VALUES (?, ?, ?, ?, ?)`,
+			int64(r.Step), r.ActorID, r.URI, r.Query, r.ResultHash)
 	}
 	if cp := c.Checkpoint; cp != nil {
 		w.exec(`INSERT INTO checkpoints VALUES (?, ?, ?, ?)`, int64(cp.Step), int64(cp.Time), cp.StateHash[:], cp.Blob)
@@ -592,6 +637,64 @@ func (s *SQLite) Chronicle(scopes []string, since uint64, limit int) ([]ActorEve
 		out[i].CausedBy = keepVisible(out[i].CausedBy, visible)
 	}
 	return out, nil
+}
+
+// in returns the placeholders and arguments of an IN list.
+func in(ss []string) (string, []any) {
+	args := make([]any, len(ss))
+	for i, s := range ss {
+		args[i] = s
+	}
+	return `(` + strings.TrimSuffix(strings.Repeat(`?, `, len(ss)), `, `) + `)`, args
+}
+
+func (s *SQLite) ChronicleSeqAt(scopes []string, step uint64) (n uint64, err error) {
+	list, args := in(scopes)
+	return n, s.db.QueryRow(`SELECT COUNT(DISTINCT seq) FROM chronicle_scopes WHERE scope IN `+list+` AND seq <=
+		COALESCE((SELECT MAX(seq) FROM chronicle_events WHERE step =
+			(SELECT MAX(step) FROM chronicle_events WHERE step <= ?)), 0)`, append(args, int64(step))...).Scan(asInt(&n))
+}
+
+func (s *SQLite) VisibleEvents(scopes, types []string, after uint64, limit int) ([]EventRow, uint64, error) {
+	scopeList, args := in(scopes)
+	typeList, typeArgs := in(types)
+	args = append(append(append(args, typeArgs...), int64(after)), limit)
+	rows, err := query(s, scanEvent, `SELECT `+eventCols+` FROM chronicle_events e WHERE EXISTS (
+		SELECT 1 FROM chronicle_scopes c WHERE c.seq = e.seq AND c.scope IN `+scopeList+`)
+		AND type IN `+typeList+` AND seq > ? ORDER BY seq LIMIT ?`, args...)
+	if err != nil || len(rows) == 0 {
+		return nil, after, err
+	}
+	err = s.db.QueryRow(`SELECT seq FROM chronicle_events WHERE event_id = ?`, rows[len(rows)-1].Event.EventID).Scan(asInt(&after))
+	return rows, after, err
+}
+
+// observed reads one of the observer tables, which a save file opened read-only
+// may still lack.
+func observed[T any](s *SQLite, table string, scan func(*sql.Rows) (T, error), from, to uint64) ([]T, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil || n == 0 {
+		return nil, err
+	}
+	return query(s, scan, `SELECT * FROM `+table+` WHERE step BETWEEN ? AND ? ORDER BY rowid`, int64(from), int64(to))
+}
+
+func (s *SQLite) ActorViews(from, to uint64) ([]ViewRow, error) {
+	return observed(s, "actor_views", func(r *sql.Rows) (v ViewRow, err error) {
+		var packed []byte
+		if err = r.Scan(asInt(&v.Step), &v.ActorID, &v.Hash, &packed); err != nil {
+			return v, err
+		}
+		v.Snapshot, err = zstdDecoder().DecodeAll(packed, nil)
+		return v, err
+	}, from, to)
+}
+
+func (s *SQLite) ResourceReads(from, to uint64) ([]ReadRow, error) {
+	return observed(s, "actor_resource_reads", func(r *sql.Rows) (v ReadRow, err error) {
+		var id int64
+		return v, r.Scan(&id, asInt(&v.Step), &v.ActorID, &v.URI, &v.Query, &v.ResultHash)
+	}, from, to)
 }
 
 // Actors reads the actor records, sorted by ID.

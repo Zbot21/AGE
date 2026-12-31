@@ -3,21 +3,28 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	"github.com/Zbot21/AGE/pkg/engine"
 	"github.com/Zbot21/AGE/pkg/store"
 )
 
-// DriverCLI seats a person at the terminal; DriverBot, followed by a name, seats
-// one of the cartridge's bots.
+// Drivers of a seat. DriverBot is followed by the name of one of the cartridge's
+// bots. DriverToken is the network: on the command line it is followed by ":" and
+// the actor's bearer token, but the token goes no further than Seat.Token.
 const (
-	DriverCLI = "cli"
-	DriverBot = "bot:"
+	DriverCLI   = "cli"
+	DriverBot   = "bot:"
+	DriverStdio = "mcp-stdio"
+	DriverToken = "token"
 )
 
 // Seat says who acts for an actor.
@@ -25,33 +32,60 @@ type Seat struct {
 	ActorID string
 	Role    string
 	Driver  string
+	Token   string // secret; never logged or saved
+	Model   string // logged as the model_id of what the actor does over the network
 }
 
-// ParseSeat reads "<id>:<role>=<driver>".
+// Remote reports whether the actor acts from outside this process.
+func (s Seat) Remote() bool { return s.Driver == DriverStdio || s.Driver == DriverToken }
+
+var bearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
+// ParseSeat reads "<id>:<role>=<driver>[,model=<model_id>]". Its errors do not
+// repeat a token.
 func ParseSeat(s string) (Seat, error) {
 	who, driver, ok := strings.Cut(s, "=")
 	id, role, ok2 := strings.Cut(who, ":")
 	if !ok || !ok2 || id == "" || role == "" {
-		return Seat{}, fmt.Errorf("actor %q: want <id>:<role>=<driver>", s)
+		return Seat{}, fmt.Errorf("actor %q: want <id>:<role>=<driver>", who)
 	}
-	seat := Seat{id, role, driver}
-	if driver != DriverCLI && (!strings.HasPrefix(driver, DriverBot) || driver == DriverBot) {
-		return seat, fmt.Errorf("actor %q: unknown driver %q; use cli or bot:<name>", s, driver)
+	seat := Seat{ActorID: id, Role: role}
+	model := ""
+	if i := strings.LastIndex(driver, ",model="); i >= 0 {
+		driver, model = driver[:i], driver[i+len(",model="):]
+		if model == "" || !utf8.ValidString(model) {
+			return seat, fmt.Errorf("actor %q: model= needs a name", who)
+		}
+	}
+	token, isToken := strings.CutPrefix(driver, DriverToken+":")
+	switch {
+	case isToken && !bearer.MatchString(token):
+		return seat, fmt.Errorf("actor %q: a token is made of letters, digits and . _ ~ + / -", who)
+	case isToken:
+		seat.Driver, seat.Token, seat.Model = DriverToken, token, model
+	case driver == DriverStdio:
+		seat.Driver, seat.Model = driver, model
+	case driver != DriverCLI && (!strings.HasPrefix(driver, DriverBot) || driver == DriverBot):
+		return seat, fmt.Errorf("actor %q: unknown driver; use cli, bot:<name>, mcp-stdio or token:<bearer_token>", who)
+	case model != "":
+		return seat, fmt.Errorf("actor %q: only mcp-stdio and token: take a model", who)
+	default:
+		seat.Driver = driver
 	}
 	return seat, nil
 }
 
 // Drivers returns who was last seated at each actor of a stored run, as logged
-// by Connect.
-func Drivers(b store.Backend) (map[string]string, error) {
+// by Connect. Tokens are not among it.
+func Drivers(b store.Backend) (map[string]Seat, error) {
 	rows, err := b.ConnectionInputs()
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
+	out := map[string]Seat{}
 	for _, r := range rows {
 		if d := r.Args["driver"].String; r.Verb == "connect" && d != "" {
-			out[r.ActorID] = d
+			out[r.ActorID] = Seat{ActorID: r.ActorID, Driver: d, Model: r.ModelID}
 		}
 	}
 	return out, nil
@@ -86,17 +120,17 @@ func Connect(e *engine.Engine, seats []Seat) error {
 		}
 	}
 	for _, s := range seats {
-		if err := connection(e, "connect", s); err != nil {
+		res, err := e.Connect(s.ActorID, s.Driver, s.Model)
+		if err := refused("connect", s, res, err); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func connection(e *engine.Engine, kind string, s Seat) error {
-	res, err := e.Control(abi.ControlInput{Kind: kind, ActorID: s.ActorID, Payload: map[string]abi.Value{"driver": abi.Str(s.Driver)}})
+func refused(what string, s Seat, res engine.Result, err error) error {
 	if err == nil && res.Status == store.StatusRejected {
-		err = fmt.Errorf("%s of actor %q was refused: %s", kind, s.ActorID, res.Code)
+		err = fmt.Errorf("%s of actor %q was refused: %s", what, s.ActorID, res.Code)
 	}
 	return err
 }
@@ -138,6 +172,74 @@ func current(e *engine.Engine, seats []Seat) []Seat {
 		}
 	}
 	return seats
+}
+
+// Attend is Play for the people at the terminal while somebody else runs the
+// steps, the bots and the actors who are not here: submitted is called after
+// every choice. It returns when a person quits or ctx is done; to interrupt a
+// question, also close the terminal's input.
+func Attend(ctx context.Context, e *engine.Engine, seats []Seat, term *Terminal, submitted func()) error {
+	seats = slices.DeleteFunc(slices.Clone(seats), func(s Seat) bool { return s.Driver != DriverCLI })
+	woken := make([]atomic.Uint64, len(seats)) // step of the last wake
+	news := make(chan struct{}, 1)
+	for i, s := range seats {
+		wakes, cancel := e.Subscribe(s.ActorID, true)
+		go func() {
+			defer cancel()
+			for {
+				select {
+				case w := <-wakes:
+					woken[i].Store(w.Step)
+					select {
+					case news <- struct{}{}:
+					default:
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	passed := map[string]bool{} // who has nothing to add to what they last saw
+	for ctx.Err() == nil {
+		absent, err := e.Absent()
+		if err != nil {
+			return err
+		}
+		next := -1
+		for i, s := range current(e, seats) {
+			if passed[s.ActorID] && woken[i].Load() > term.shown[s.ActorID] {
+				delete(passed, s.ActorID)
+			}
+			seats[i] = s
+			if !slices.Contains(absent, s.ActorID) || passed[s.ActorID] {
+				continue
+			}
+			if s.Role != roleDM { // players before referees
+				next = i
+				break
+			}
+			if next < 0 {
+				next = i
+			}
+		}
+		if next < 0 {
+			select {
+			case <-news:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		s := seats[next]
+		if err := term.turn(e, s); err != nil {
+			return err
+		}
+		if s.Role == roleDM || term.stuck {
+			passed[s.ActorID] = true
+		}
+		submitted()
+	}
+	return ctx.Err()
 }
 
 // round lets every absent actor choose once.
@@ -195,7 +297,8 @@ func round(e *engine.Engine, seats []Seat, term *Terminal) error {
 // Disconnect logs that the seated actors have left.
 func Disconnect(e *engine.Engine, seats []Seat) error {
 	for _, s := range seats {
-		if err := connection(e, "disconnect", s); err != nil {
+		res, err := e.Control(abi.ControlInput{Kind: "disconnect", ActorID: s.ActorID, Payload: map[string]abi.Value{"driver": abi.Str(s.Driver)}})
+		if err := refused("disconnect", s, res, err); err != nil {
 			return err
 		}
 	}

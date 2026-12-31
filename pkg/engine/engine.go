@@ -33,6 +33,7 @@ type Cartridge struct {
 	Runtime         abi.Runtime
 	Bundle          []byte // self-contained snapshot stored in the save file
 	StarlarkVersion string // empty for runtimes that are not Starlark
+	Rules           string // rulebook for the actors, in Markdown; may be empty
 }
 
 // Hash identifies the bundle.
@@ -53,6 +54,9 @@ type Options struct {
 	FlushEvery int
 	// RequestCache is how many settled request_id results stay in RAM.
 	RequestCache int
+	// RecordViews stores every view served to an actor in actor_views, and what
+	// RecordRead is told in actor_resource_reads.
+	RecordViews bool
 	// JSONL receives one line per durable step.
 	JSONL io.Writer
 	// OnPhase is called as the engine enters each phase (1-6).
@@ -113,9 +117,10 @@ type Wake struct {
 type servedView struct {
 	step uint64
 	hash []byte
+	used bool // an action based on it is in the log
 }
 
-const servedViewsKept = 8 // per actor
+const servedViewsKept = 64 // per actor
 
 type reqKey struct{ actor, request string }
 
@@ -165,6 +170,8 @@ type Engine struct {
 	cacheKeys []reqKey // insertion order
 
 	served map[string][]servedView // recent views per actor, oldest first
+	views  []store.ViewRow         // to write with the next commit or flush, one per step and actor
+	reads  []store.ReadRow         // likewise
 
 	waiters map[reqKey][]chan Result
 	settled []reqKey // awaited requests settled but not yet durable
@@ -340,7 +347,7 @@ func (e *Engine) flush() error {
 	if e.broken {
 		return e.err
 	}
-	if len(e.dirty) > 0 || len(e.versions) > 0 {
+	if len(e.dirty) > 0 || len(e.versions) > 0 || len(e.views) > 0 || len(e.reads) > 0 {
 		c := &store.Commit{}
 		e.takeLogRows(c)
 		e.buffer = append(e.buffer, c)
@@ -392,6 +399,8 @@ func (e *Engine) takeLogRows(c *store.Commit) {
 	}
 	e.dirty = e.dirty[:0]
 	c.Versions, e.versions = e.versions, nil
+	c.Views, e.views = e.views, nil
+	c.Reads, e.reads = e.reads, nil
 }
 
 func (e *Engine) writeJSONL(commits []*store.Commit) error {

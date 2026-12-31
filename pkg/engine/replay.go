@@ -291,7 +291,7 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 				return rep, chk.explain(err)
 			}
 		default:
-			_, defaults, err := e.admitControl(abi.ControlInput{ControlID: row.RequestID, Kind: row.Verb, ActorID: row.ActorID, Payload: row.Args})
+			_, defaults, err := e.admitControl(abi.ControlInput{ControlID: row.RequestID, Kind: row.Verb, ActorID: row.ActorID, Payload: row.Args}, "")
 			if err != nil {
 				return rep, chk.explain(err)
 			}
@@ -502,7 +502,15 @@ func Fork(src store.Backend, step uint64, dst store.Backend) error {
 		if err != nil {
 			return err
 		}
-		var commits []*store.Commit
+		views, err := src.ActorViews(from, to)
+		if err != nil {
+			return err
+		}
+		reads, err := src.ResourceReads(from, to)
+		if err != nil {
+			return err
+		}
+		commits := []*store.Commit{{Views: views, Reads: reads}}
 		for i := range rows {
 			c := &store.Commit{Step: &rows[i]}
 			n := 0
