@@ -323,11 +323,15 @@ func TestRetiredOverStdio(t *testing.T) {
 		t.Errorf("a retired actor got %s", got.Raw)
 	}
 	playtest.Quiet(ann.Changes)
+	before := e.Last().Step
 	order("2", "hire", obj{"role": abi.Str("cook")})
 	select { // its new tools, although it asks for nothing
 	case <-ann.Changes:
 	case <-time.After(5 * time.Second):
 		t.Error("the client did not hear that its actor has other tools now")
+	}
+	if got := ann.Call("wait_for_turn", args{"since_step": before}); got.Status != "ready" {
+		t.Errorf("the step that brought the actor back does not wake it: %s", got.Raw)
 	}
 	ann.State()
 	if got := ann.Act("q", e.Last().Step, "quit", nil); got.Status != "committed" {
