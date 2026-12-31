@@ -570,6 +570,69 @@ func TestRoleReaders(t *testing.T) {
 	r.verify()
 }
 
+// Reading by role leaves no trace of what was missed while the role was gone, or
+// of when it came, at any window.
+func TestRoleReadersAreNotCounted(t *testing.T) {
+	recast := func(r *room, who, role string) {
+		r.do("committed", "ref", "kill", obj{"who": abi.Str(who), "role": abi.Str(role)})
+	}
+	for _, window := range []int64{1, 1000} {
+		cfg := obj{"hot_window": abi.Int(window), "limits": abi.Map(obj{"lounge": abi.Map(obj{"history_policy": abi.Str("join_forward")})})}
+		quiet := func(r *room, when string) {
+			t.Helper()
+			if ch := r.channel("bob", "lounge"); ch["unread_count"].Int64 != 0 || ch["archived_before_seq"].Int64 != 0 {
+				t.Errorf("window %d, %s: %+v", window, when, ch)
+			}
+		}
+		r := open(t, cfg)
+		recast(r, "ann", "ghost")
+		recast(r, "bob", "ghost")
+		r.say("bob", "lounge", "1")
+		recast(r, "bob", "player")
+		for range 3 {
+			r.say("ann", "lounge", "behind bob's back")
+		}
+		recast(r, "bob", "ghost")
+		quiet(r, "after regaining the role")
+		if b, _ := json.Marshal([]any{r.channel("bob", "lounge"), r.chronicle("bob")}); strings.Contains(string(b), "behind") {
+			t.Errorf("bob reads what he missed: %s", b)
+		}
+		r.verify()
+
+		r = open(t, cfg)
+		recast(r, "ann", "ghost")
+		r.say("ann", "lounge", "1")
+		letter := say("lounge", "2")
+		letter["deliver_delay_time"] = abi.Int(1)
+		r.do("committed", "ann", "post_message", letter)
+		recast(r, "bob", "ghost")
+		r.say("ann", "lounge", "3")
+		r.say("bob", "lounge", "4")
+		r.say("ann", "lounge", "5")
+		r.control("advance")
+		quiet(r, "after a late letter")
+		r.verify()
+	}
+}
+
+// A referee of the cartridge's own making posts out of turn.
+func TestRefereeRole(t *testing.T) {
+	c, err := LoadDir("testdata/parley", obj{"mode": abi.Str("talking_stick")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := store.NewMem(store.Meta{WorldSeed: 1})
+	e, err := engine.New(b, c, append(slices.Clone(folk), abi.ActorRecord{ActorID: "host", Role: "host", EntityID: "char_host"}), engine.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &room{t: t, e: e, b: b}
+	r.say("host", "square", "welcome")
+	r.say("ann", "square", "thanks")
+	wantLines(t, "square", r.hot("bob", "square"), "1 host: welcome", "2 ann: thanks")
+	r.verify()
+}
+
 func TestDelayedDelivery(t *testing.T) {
 	r := open(t, nil)
 	r.enroll("cat", "den", false)

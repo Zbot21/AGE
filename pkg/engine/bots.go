@@ -110,6 +110,9 @@ func (e *Engine) Manifest() abi.CartridgeManifest {
 // awaited actor. The rows follow the force_advance_step control row in the input
 // log; a replay derives them again and compares.
 func (e *Engine) forceDefaults(absent []string) ([]*input, error) {
+	if len(absent) == 0 {
+		return nil, nil
+	}
 	// All of them answer the gate that was waiting, whatever a gate would say once
 	// some of them have.
 	waiting, err := e.gate()
