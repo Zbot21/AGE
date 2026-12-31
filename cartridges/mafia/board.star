@@ -63,3 +63,11 @@ def speakers_left(world):
     if ch.get("phase_msg_count") >= ch.get("max_msgs_per_phase"):
         return []
     return [a for a in phase.get("active_actor_ids") if _may_go_on(world, phase, ch, a)]
+
+def awaited(world):
+    """The actors who may act now, as the phase has it."""
+    phase = world.get_entity(PHASE)
+    active = phase.get("active_actor_ids")
+    if phase.get("mode") == "talking_stick":
+        return [active[phase.get("speaker_index")]] if speakers_left(world) else []
+    return [a for a in active if a not in phase.get("passed_actor_ids")]

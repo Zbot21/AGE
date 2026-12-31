@@ -3,7 +3,7 @@
 
 load("@age/messages.star", "messages")
 load("board.star", "ABSTAIN", "CONFIG", "DAY_TALK", "DAY_VOTE", "DEAD_TALK", "DEN", "LOUNGE", "NIGHT_ACTIONS", "NIGHT_TALK", "PHASE", "TALKS", "TOWN",
-     "actor_ids", "ended", "living", "night_actors", "player", "player_id", "speakers_left")
+     "actor_ids", "awaited", "ended", "living", "night_actors", "player", "player_id", "speakers_left")
 load("setup.star", "POSTS_PER_DAY")
 
 NIGHT_VERBS = ["mafia_kill", "mafia_frame", "doctor_protect", "detective_investigate"]
@@ -20,6 +20,12 @@ def check_gate(world, pending, controls):
         # The mafia has no more to say. The steps it did not use still pass, and
         # look like the others, so that nobody can tell from their number.
         return gate.run(NIGHT_TALK, 0)
+    if phase.get("name") in TALKS and [c for c in controls if c.kind == "advance"]:
+        # Here an advance runs a step but leaves the clock alone, unlike in the
+        # library: the time of the next event would tell everybody of it.
+        floor = awaited(world)
+        ready = [r for r in pending if r.actor_id in floor and r.verb in TALK_VERBS]
+        return gate.run(phase.get("name"), 0, requests = ready[:1], awaited = dict(_referees(world), **{a: TALK_VERBS for a in floor}))
     return messages.phase_gate(world, pending, controls, referees = _referees(world))
 
 def _referees(world):
@@ -30,11 +36,11 @@ def _last_words(world, phase, pending, controls):
     """All the dead act in one step, each once. They know the roles, so they must not
     be able to count out a message to the living, not even in steps with refused posts."""
     dead = phase.get("active_actor_ids")
-    awaited = dict(_referees(world), **{a: TALK_VERBS for a in dead})
+    expected = dict(_referees(world), **{a: TALK_VERBS for a in dead})
     ready = [r for r in pending if r.actor_id in dead]
     if len(ready) < len(dead) and not [c for c in controls if c.kind in ("force_advance_step", "advance")]:
-        return gate.wait(awaited)
-    return gate.run(DEAD_TALK, 0, requests = ready, awaited = awaited)
+        return gate.wait(expected)
+    return gate.run(DEAD_TALK, 0, requests = ready, awaited = expected)
 
 def arbitrate(ctx, world, requests):
     """By actor, so that the order of events does not show who was quickest."""
@@ -125,6 +131,7 @@ def begin(ctx, world, name, round):
     elif name == NIGHT_TALK:
         who, room = actor_ids([p for p in alive if p.get("faction") == "mafia"]), DEN
     elif name == DEAD_TALK:
+        # Open floor, in that nobody has to wait for a turn; _last_words runs them all in one step.
         who, room, mode = actor_ids(_dead(world)), LOUNGE, "open_floor"
     elif name == DAY_VOTE:
         who, room, mode, verbs = actor_ids(alive), None, "all_simultaneous", ["cast_vote"]

@@ -25,13 +25,14 @@ matches the detective gets every answer the wrong way round without knowing it.
 ## A round
 
 1. `day_discussion`: the living talk in `chan:town_square`, at most two messages of 1000
-   bytes each. Usually one speaks at a time; whoever may speak has `is_your_turn`.
-   `pass` ends your part in the discussion.
+   bytes each, with `post_message`. Usually one speaks at a time; whoever may speak has
+   `is_your_turn`. `pass` ends your part in the discussion.
 2. `day_vote`: all the living vote at the same time with `cast_vote`, for a player or for
    `abstain`. Whoever has the most votes is out, unless others have as many or at least as
    many abstain. Then nobody leaves. Afterwards everybody can see who voted for whom.
 3. `night_mafia_chat`: the mafia talks in `chan:mafia_den`, at most two messages of 800
-   bytes each, and four turns in all. A refused message costs a turn.
+   bytes each, and four turns in all, unless the match says otherwise. A refused message costs
+   a turn.
 4. `night_actions`: everybody with something to do gives a secret order at the same time:
    `mafia_kill`, `mafia_frame`, `doctor_protect` or `detective_investigate`.
    In the morning all learn who was killed, or that nobody was. The detective gets the

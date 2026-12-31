@@ -20,10 +20,10 @@ def read_table(ctx, view):
     if view.get_entity(PHASE).get("name") not in (DAY_TALK, DAY_VOTE):  # the day's talk is over, but not forgotten
         now = max([m["posted_time"] for m in said] + [0])
     today = [m for m in said if m["posted_time"] == now]
-    named = {}  # living actor to whoever claims to have found them out
+    named = {}  # living actor to whoever claims to have found them out, who may be dead by now
     for m in said:
         for a in alive:
-            if claim(a) in m["body"] and m["sender"] in alive and m["sender"] != a:
+            if claim(a) in m["body"] and m["sender"] != a:
                 named[a] = m["sender"]
     accused = {}
     for m in today:

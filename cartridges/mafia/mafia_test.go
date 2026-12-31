@@ -481,6 +481,7 @@ func TestBadConfig(t *testing.T) {
 		"budget":         {"fixed_night_event_id_budget": abi.Int(23)},
 		"huge budget":    {"fixed_night_event_id_budget": abi.Int(1 << 62)},
 		"roles":          {"fixed_roles": abi.Map(obj{"p1": abi.Int(1)})},
+		"role list":      {"fixed_roles": abi.Map(obj{"p1": abi.List()})},
 		"steps":          {"fixed_night_chat_steps": abi.Int(13)},
 		"cast":           {"fixed_roles": abi.Map(obj{"p1": abi.Str("mafia")})},
 		"framer unasked": {"fixed_roles": abi.Map(func() obj { r := maps.Clone(roles.Map); r["p2"] = abi.Str("framer"); return r }())},
@@ -489,8 +490,8 @@ func TestBadConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := engine.New(store.NewMem(store.Meta{}), cart, cast(), engine.Options{}); err == nil {
-			t.Errorf("%s: %v was accepted", name, c)
+		if _, err := engine.New(store.NewMem(store.Meta{}), cart, cast(), engine.Options{}); err == nil || !strings.Contains(err.Error(), "mafia: ") {
+			t.Errorf("%s: %v gave %v", name, c, err)
 		}
 	}
 	cart, err := starlark.LoadDir(".", nil)
@@ -658,6 +659,48 @@ func TestCutShort(t *testing.T) {
 	m.verify()
 }
 
+// TestAdvanceInTalk: an advance runs a step of a discussion, but no time passes.
+func TestAdvanceInTalk(t *testing.T) {
+	for _, mode := range []string{"talking_stick", "open_floor"} {
+		m := start(t, obj{"day_discussion_mode": abi.Str(mode)})
+		m.post("p1", town, "one")
+		before, waits := m.e.Last(), m.awaited()
+		m.control("advance")
+		if now := m.e.Last(); now.Step != before.Step+1 || now.Time != before.Time {
+			t.Errorf("%s: from step %d at %d to step %d at %d", mode, before.Step, before.Time, now.Step, now.Time)
+		}
+		m.wantAwaited(waits...)
+		m.post(waits[len(waits)-1], town, "two")
+		m.vote(nil)
+		m.verify()
+	}
+}
+
+// TestBotsRememberTheDetective: what a detective found out counts after their death.
+func TestBotsRememberTheDetective(t *testing.T) {
+	m := start(t, nil)
+	for m.phase() == dayTalk {
+		if a := m.awaited()[0]; a == "p4" && m.prop("player:p4", "town_messages_sent").Int64 == 0 {
+			m.post(a, town, "I investigated p2: mafia.")
+		} else {
+			m.pass(a)
+		}
+	}
+	m.vote(nil)
+	m.night(orders{"p1": "p4", "p3": "p3", "p4": "p1"})
+	m.dead(nil)
+	m.hush(dayTalk)
+	for _, a := range []string{"p3", "p5", "p6", "p7"} {
+		if res, err := m.e.RunBot(a, "heuristic"); err != nil || res.Status == store.StatusRejected {
+			t.Fatalf("%+v %v", res, err)
+		}
+	}
+	m.run(m.target("p1", "cast_vote", "abstain"), m.target("p2", "cast_vote", "abstain"))
+	if m.alive("p2") {
+		t.Error("the town has forgotten the detective")
+	}
+}
+
 // ---- the night ----
 
 func TestNightResolution(t *testing.T) {
@@ -700,6 +743,9 @@ func TestNightResolution(t *testing.T) {
 		}
 		if framed && !slices.Contains(truth.CausedBy, m.last("eye", "night_intent_frame").EventID) {
 			t.Errorf("%s: the frame is not among the causes", name)
+		}
+		if !slices.Equal(audit.CausedBy, truth.CausedBy) {
+			t.Errorf("%s: the audit is caused by %v, the result by %v", name, audit.CausedBy, truth.CausedBy)
 		}
 		if m.alive(c.orders["p1"]) {
 			t.Errorf("%s: %s lives", name, c.orders["p1"])

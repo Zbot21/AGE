@@ -97,6 +97,14 @@ func TestEveryNightLooksTheSame(t *testing.T) {
 				m.force()
 			}
 		},
+		"the referee advances the den": func(m *match) {
+			m.vote(nil)
+			m.control("advance")
+			m.post("p1", den, "p5?")
+			m.control("advance")
+			m.pass("p2")
+			m.night(orders{"p1": "p5", "p2": "p6", "p3": "p3", "p4": "p6"})
+		},
 	}
 	want := map[string]place{nightActions: {4, 0, 7}, "dawn": {5, 1, 23}, "doctor_save": {5, 1, 22}, "investigation_result": {5, 1, 24}, "next phase": {5, 1, 34}}
 	for name, play := range nights {

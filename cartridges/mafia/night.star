@@ -62,10 +62,11 @@ def resolve_night(ctx, world):
     if suspect:  # also when the detective dies this very night
         true, told, reason = _finding(world, suspect, suspect == framed, player(world, detective).get("sanity") == "insane")
         entry = {"round": round, "target_id": suspect, "result": told}
+        causes = [investigate_evt] + ([frame_evt] if suspect == framed else [])
         audit = {"detective_id": detective, "target_id": suspect, "true_alignment": true, "delivered_alignment": told, "poisoned": true != told, "reason": reason}
         out += [
             mut.set_prop(player_id(detective), "investigation_log", list(player(world, detective).get("investigation_log")) + [entry]),
-            evt.emit("investigation_audit", audit, visibility = HIDDEN, salience = 40, caused_by = [investigate_evt], event_id = ctx.next_event_id()),
+            evt.emit("investigation_audit", audit, visibility = HIDDEN, salience = 40, caused_by = causes, event_id = ctx.next_event_id()),
         ]
 
     start, budget = rules.get("night_start_event_id"), rules.get("fixed_night_event_id_budget")
@@ -83,7 +84,6 @@ def resolve_night(ctx, world):
     else:
         out.append(evt.public("dawn_peaceful", {"round": round}, salience = 65, caused_by = [save] if saved else [], event_id = dawn))
     if suspect:
-        causes = [investigate_evt] + ([frame_evt] if suspect == framed else [])
         out.append(evt.emit("investigation_result", entry, visibility = HIDDEN + ["actor:" + detective], salience = 75, caused_by = causes, event_id = result))
     out.append(finish(world, [target] if target and not saved else [], True, [dawn], event_id = end))
     use_up_ids(ctx, start + budget)
