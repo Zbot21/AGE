@@ -33,9 +33,6 @@ func NewOpenAICompat(name string, cfg runner.BackendConfig, _ runner.FactoryOpti
 	if cfg.ToolMode != "native" && cfg.ToolMode != "json_fallback" {
 		return nil, fmt.Errorf("backend %q (openai-compat): unsupported tool_mode %q", name, cfg.ToolMode)
 	}
-	if cfg.APIKeyEnv != "" && os.Getenv(cfg.APIKeyEnv) == "" {
-		return nil, fmt.Errorf("backend %q (openai-compat): environment variable %s is not set", name, cfg.APIKeyEnv)
-	}
 	return &OpenAICompatRunner{
 		name:   name,
 		cfg:    cfg,

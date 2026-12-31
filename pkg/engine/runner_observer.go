@@ -94,3 +94,56 @@ func (e *Engine) ReadRunner(fn func(store.RunnerStore) error) error {
 	}
 	return fn(rs)
 }
+
+// ResumeChronicleSeq returns the actor-local chronicle sequence number through
+// the basis_step of actorID's most recent non-rejected action, so a resumed seat
+// skips history it already saw while still receiving events emitted by and after
+// its last move. Returns (0, false, nil) if the actor has no prior logged action.
+func (e *Engine) ResumeChronicleSeq(actorID string) (uint64, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.flush(); err != nil {
+		return 0, false, err
+	}
+	actor, ok := store.NewOverlay(e.graph).GetActor(actorID)
+	if !ok {
+		return 0, false, nil
+	}
+	var (
+		basis uint64
+		found bool
+		err   error
+	)
+	if rs, ok := e.backend.(store.RunnerStore); ok {
+		basis, found, err = rs.LastActorActionBasisStep(actorID)
+		if err != nil || !found {
+			return 0, false, err
+		}
+	} else {
+		// Fallback for --memory-only backend.
+		var seq uint64
+		for {
+			rows, rerr := e.backend.InputsAfter(seq, 1000)
+			if rerr != nil {
+				return 0, false, rerr
+			}
+			for _, r := range rows {
+				seq = r.ArrivalSeq
+				if r.ActorID == actorID && (r.Kind == store.KindAction || r.Kind == store.KindBotAction) && r.Status != store.StatusRejected {
+					basis, found = r.BasisStep, true
+				}
+			}
+			if len(rows) < 1000 {
+				break
+			}
+		}
+		if !found {
+			return 0, false, nil
+		}
+	}
+	cseq, err := e.backend.ChronicleSeqAt(scopesOf(actor), basis)
+	if err != nil {
+		return 0, false, err
+	}
+	return cseq, true, nil
+}

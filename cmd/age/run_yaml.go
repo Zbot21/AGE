@@ -45,23 +45,6 @@ func isYAMLTarget(target string, yf yamlRunFlags) bool {
 	return false
 }
 
-func loadFlagConfig(configPath, configJSON string) (map[string]abi.Value, error) {
-	if configPath != "" && configJSON != "" {
-		return nil, usagef("--config and --config-json exclude each other")
-	}
-	if configPath != "" {
-		raw, err := os.ReadFile(configPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading --config %s: %w", configPath, err)
-		}
-		return runner.ParseConfigJSON(raw)
-	}
-	if configJSON != "" {
-		return runner.ParseConfigJSON([]byte(configJSON))
-	}
-	return nil, nil
-}
-
 func runYAML(yamlPath string, yf yamlRunFlags, out, errOut io.Writer) (err error) {
 	cfg, err := runner.LoadConfig(yamlPath)
 	if err != nil {

@@ -222,6 +222,13 @@ func (h *Host) LatestNotebook(actorID string) (string, uint64, bool, error) {
 	return row.Content, row.Step, ok, err
 }
 
+// ResumeChronicleSeq returns the actor-local chronicle sequence cursor through
+// the basis_step of actorID's last logged action (if any), so a resumed seat
+// skips history it already observed while still seeing the result of its last move.
+func (h *Host) ResumeChronicleSeq(actorID string) (uint64, bool, error) {
+	return h.e.ResumeChronicleSeq(actorID)
+}
+
 // TotalTelemetryCostMicroUSD returns total recorded micro-USD cost through the single SQLite owner.
 func (h *Host) TotalTelemetryCostMicroUSD() (int64, error) {
 	var total int64

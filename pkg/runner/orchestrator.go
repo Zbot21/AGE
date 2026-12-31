@@ -29,6 +29,7 @@ import (
 const (
 	httpHeaderTimeout = 10 * time.Second
 	httpCloseTimeout  = 2 * time.Second
+	maxRetryAfterCap  = 30 * time.Second
 )
 
 // StuckError is returned when force_advance_step makes zero progress and on_failure.if_stuck == "abort".
@@ -149,9 +150,22 @@ func NewOrchestrator(e *engine.Engine, cfg *WorldConfig, opts RunOptions) (*Orch
 		barrierCheck: make(chan struct{}, 1),
 	}
 
-	// Instantiate all configured backends and their max_concurrent semaphores.
+	// Instantiate only backends actually referenced by seats or new_actors,
+	// so unused providers (e.g. under --override-player-runners) are never initialized.
+	usedBackends := map[string]bool{}
+	for _, s := range cfg.Seats {
+		if s.Backend != "external" && !strings.HasPrefix(s.Backend, "bot:") {
+			usedBackends[s.Backend] = true
+		}
+	}
+	for _, s := range cfg.NewActors {
+		if s.Backend != "external" && !strings.HasPrefix(s.Backend, "bot:") {
+			usedBackends[s.Backend] = true
+		}
+	}
 	factoryOpts := FactoryOptions{KeepWorkDirs: opts.KeepWorkDirs, Log: opts.Log}
-	for name, bcfg := range cfg.Backends {
+	for name := range usedBackends {
+		bcfg := cfg.Backends[name]
 		r, err := NewRunner(name, bcfg, factoryOpts)
 		if err != nil {
 			o.closeRunners()
@@ -290,6 +304,9 @@ func (o *Orchestrator) onSeated(runCtx context.Context, s host.AssignedSeat) {
 
 	if s.Assignment.Kind == host.AssignExternal {
 		o.logf("token of %s (role %s): %s", s.Actor.ActorID, s.Actor.Role, s.Token)
+		if rs.seatCfg.ActWhen == "manual" && rs.seatCfg.TurnTimeout.Duration() > 0 {
+			o.logf("warning: external seat %q has turn_timeout=%s with act_when=manual; set act_when: awaited to enforce turn_timeout on an external player", rs.actorID, rs.seatCfg.TurnTimeout.Duration())
+		}
 		if rs.seatCfg.ActWhen != "manual" && rs.seatCfg.TurnTimeout.Duration() > 0 {
 			seatCtx, cancel := context.WithCancel(runCtx)
 			o.seatsMu.Lock()
@@ -797,11 +814,22 @@ func drainChronicle(ctx context.Context, mcpClient *MCPClient, sinceSeq uint64) 
 	}
 }
 
-func retryWait(ctx context.Context, retryNum int, retryAfter time.Duration) bool {
+func retryCap(turnTimeout time.Duration) time.Duration {
+	cap := maxRetryAfterCap
+	if turnTimeout > 0 && turnTimeout < cap {
+		cap = turnTimeout
+	}
+	return cap
+}
+
+func retryWait(ctx context.Context, retryNum int, retryAfter, cap time.Duration) bool {
 	delay := retryAfter
 	if delay <= 0 {
 		shift := min(retryNum-1, 6)
-		delay = min(250*time.Millisecond<<shift, 10*time.Second)
+		delay = min(250*time.Millisecond<<shift, cap)
+	}
+	if cap > 0 && delay > cap {
+		delay = cap
 	}
 	t := time.NewTimer(delay)
 	defer t.Stop()
@@ -832,7 +860,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 			}
 			return
 		}
-		if !retryWait(ctx, attempt+1, 0) {
+		if !retryWait(ctx, attempt+1, 0, retryCap(rs.seatCfg.TurnTimeout.Duration())) {
 			return
 		}
 	}
@@ -848,13 +876,18 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 
 	var lastChronicleSeq uint64
 	var lastOwnStep uint64
-	// On resume (or mid-run join at step > 0), or for act_when: on_event, start
-	// from the current end of the chronicle so old history is NOT presented as
-	// "New Visible Chronicle Events".
-	if rs.seatCfg.ActWhen == "on_event" || o.host.LastStep().Step > 0 {
+	// Seed chronicle cursor:
+	// - act_when: on_event starts from the current end so historical events don't immediately fire.
+	// - Otherwise, if the actor has a prior logged move (e.g. on resume), start from the
+	//   chronicle position of its last move's basis_step so old history already seen is skipped
+	//   while the outcome of its last move (e.g. fainted monster) is still delivered!
+	// - A newly spawned actor with no prior moves starts from 0 (bounded by BoundChronicleEvents).
+	if rs.seatCfg.ActWhen == "on_event" {
 		if _, nextSeq, err := drainChronicle(ctx, mcpClient, 0); err == nil {
 			lastChronicleSeq = nextSeq
 		}
+	} else if seq, hasLastMove, err := o.host.ResumeChronicleSeq(rs.actorID); err == nil && hasLastMove {
+		lastChronicleSeq = seq
 	}
 
 	// Evaluate immediately once, then on every wake or host activity.
@@ -1002,7 +1035,7 @@ func (o *Orchestrator) executeSeatTurn(
 				o.markSeatFailed(rs.actorID, promptStep, "mcp_read_state")
 				return 0
 			}
-			if !retryWait(ctx, transportRetries, 0) {
+			if !retryWait(ctx, transportRetries, 0, retryCap(rs.seatCfg.TurnTimeout.Duration())) {
 				return 0
 			}
 			continue
@@ -1048,6 +1081,7 @@ func (o *Orchestrator) executeSeatTurn(
 			CanonicalModel:   rs.canonicalID,
 			Params:           rs.seatCfg.Params,
 			TurnTimeout:      rs.seatCfg.TurnTimeout.Duration(),
+			ActionTimeout:    o.cfg.ActionTimeout.Duration(),
 			Rules:            rules,
 			State:            snap,
 			StateJSON:        stateText,
@@ -1120,7 +1154,14 @@ func (o *Orchestrator) executeSeatTurn(
 			return 0
 		case OutcomeTransport:
 			// Reuse the exact same request_id for idempotent transport retries,
-			// honoring Retry-After or exponential backoff so busy providers aren't hammered.
+			// honoring Retry-After (bounded by retryCap so a provider can never
+			// stall the run for hours) or exponential backoff.
+			cap := retryCap(rs.seatCfg.TurnTimeout.Duration())
+			if res.RetryAfter > cap {
+				o.logf("seat %s at step %d: provider requested Retry-After %s exceeding cap %s (%s); failing turn", rs.actorID, basisStep, res.RetryAfter, cap, res.ErrorKind)
+				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "rate_limited"))
+				return 0
+			}
 			transportRetries++
 			prevError = res.ErrorDetail
 			if transportRetries > maxRetries {
@@ -1128,7 +1169,13 @@ func (o *Orchestrator) executeSeatTurn(
 				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "transport"))
 				return 0
 			}
-			if !retryWait(ctx, transportRetries, res.RetryAfter) {
+			waitFor := res.RetryAfter
+			if waitFor <= 0 {
+				shift := min(transportRetries-1, 6)
+				waitFor = min(250*time.Millisecond<<shift, cap)
+			}
+			o.logf("seat %s at step %d: retrying in %s after %s (attempt %d/%d)", rs.actorID, basisStep, waitFor, nonEmpty(res.ErrorKind, "transport"), transportRetries, maxRetries)
+			if !retryWait(ctx, transportRetries, waitFor, cap) {
 				return 0
 			}
 			continue

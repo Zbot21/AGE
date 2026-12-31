@@ -230,12 +230,15 @@ func ExpandArgsTemplate(tmpl []string, tc *runner.TurnContext, prep *SeatPrep) [
 // completion, WaitDelay protection against setsid-detached children, and Unix
 // process-group supervision (-pgid SIGTERM -> grace -> SIGKILL) on every exit path.
 func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func(prep *SeatPrep) (Invocation, error)) (runner.TurnResult, error) {
+	releaseSlot := func() {}
 	if tc.AcquireSlot != nil {
 		release, err := tc.AcquireSlot(ctx)
 		if err != nil {
 			return runner.TurnResult{Outcome: runner.OutcomeCanceled}, nil
 		}
-		defer release()
+		var slotOnce sync.Once
+		releaseSlot = func() { slotOnce.Do(release) }
+		defer releaseSlot()
 	}
 	if tc.CheckSeatStatus != nil {
 		if st, err := tc.CheckSeatStatus(); err == nil && (st == host.SeatPending || st == host.SeatCommitted) {
@@ -394,7 +397,8 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
-	finishAfterSubmit := func(st host.SeatStatus) (runner.TurnResult, error) {
+	finishAfterCommitted := func(st host.SeatStatus) (runner.TurnResult, error) {
+		releaseSlot()
 		select {
 		case <-exitCh:
 			cleanupResidualGroup()
@@ -404,6 +408,64 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 		return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
 	}
 
+	// waitPendingThenFinish handles simultaneous turns where this seat's move
+	// was accepted as pending while waiting for a slower opponent:
+	//   1. Frees the backend concurrency slot immediately so a peer on the same
+	//      max_concurrent=1 backend can run without stalling.
+	//   2. Waits up to max(action_timeout+postSubmitGrace, turn_timeout) for the
+	//      step to settle (or the subprocess to exit on its own).
+	//   3. Starts the postSubmitGrace countdown only AFTER the step settles so
+	//      the subprocess always has time to print its JSON usage and notebook.
+	waitPendingThenFinish := func() (runner.TurnResult, error) {
+		releaseSlot()
+		actionTimeout := tc.ActionTimeout
+		if actionTimeout <= 0 {
+			actionTimeout = host.DefaultActionTimeout
+		}
+		peerWaitCap := actionTimeout + postSubmitGrace
+		if turnTimeout > peerWaitCap {
+			peerWaitCap = turnTimeout
+		}
+		peerTimer := time.NewTimer(peerWaitCap)
+		defer peerTimer.Stop()
+
+		for {
+			select {
+			case <-exitCh:
+				cleanupResidualGroup()
+				st := host.SeatPending
+				if cur, ok := checkDone(); ok {
+					st = cur
+				}
+				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+			case <-ticker.C:
+				if tc.CheckSeatStatus != nil {
+					if cur, err := tc.CheckSeatStatus(); err == nil && cur != host.SeatPending {
+						return finishAfterCommitted(cur)
+					}
+				}
+			case <-peerTimer.C:
+				terminateGroup()
+				return s.buildActedResult(prep, stdoutBuf.String(), host.SeatPending, time.Since(t0)), nil
+			case <-ctx.Done():
+				if tc.CheckSeatStatus != nil {
+					if cur, err := tc.CheckSeatStatus(); err == nil && cur == host.SeatCommitted {
+						return finishAfterCommitted(cur)
+					}
+				}
+				terminateGroup()
+				return s.buildActedResult(prep, stdoutBuf.String(), host.SeatPending, time.Since(t0)), nil
+			}
+		}
+	}
+
+	handleDoneStatus := func(st host.SeatStatus) (runner.TurnResult, error) {
+		if st == host.SeatPending {
+			return waitPendingThenFinish()
+		}
+		return finishAfterCommitted(st)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -411,7 +473,7 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 			// or hit stop.max_steps), allow postSubmitGrace for the subprocess to finish
 			// printing its JSON usage envelope and notebook before stopping it.
 			if st, done := checkDone(); done {
-				return finishAfterSubmit(st)
+				return handleDoneStatus(st)
 			}
 			terminateGroup()
 			return runner.TurnResult{Outcome: runner.OutcomeCanceled}, nil
@@ -419,29 +481,26 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 		case <-timer.C:
 			// Check once more if seat submitted right as timeout fired.
 			if st, done := checkDone(); done {
-				return finishAfterSubmit(st)
+				return handleDoneStatus(st)
 			}
 			terminateGroup()
-			ms := time.Since(t0).Milliseconds()
+			metrics := s.buildFailedMetrics(stdoutBuf.String(), tc.CanonicalModel, time.Since(t0), "timeout")
 			return runner.TurnResult{
 				Outcome:     runner.OutcomeTimeout,
 				ErrorKind:   "timeout",
 				ErrorDetail: "harness exceeded turn_timeout",
-				Calls:       []runner.CallMetrics{{RespondingModel: tc.CanonicalModel, LatencyMs: ms, ErrorKind: "timeout"}},
+				Calls:       []runner.CallMetrics{metrics},
 			}, nil
 
 		case <-ticker.C:
 			// Host-authoritative single-action completion:
-			// As soon as host reports pending or committed for this step, the turn
-			// is accepted (and Host's single-action turn gate blocks any 2nd move).
-			// Give the subprocess up to postSubmitGrace to exit cleanly and emit
-			// its JSON usage envelope and notebook, then clean up the process group.
+			// - If pending: free slot and wait for the step to settle before starting postSubmitGrace.
+			// - If committed: start postSubmitGrace so the subprocess can print usage & notebook.
 			if st, done := checkDone(); done {
-				return finishAfterSubmit(st)
+				return handleDoneStatus(st)
 			}
 
 		case waitErr := <-exitCh:
-			ms := time.Since(t0).Milliseconds()
 			// Always clean up any helper processes left behind in -pgid (SIGTERM -> SIGKILL).
 			cleanupResidualGroup()
 			if st, done := checkDone(); done {
@@ -450,11 +509,12 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 			outStr := stdoutBuf.String()
 			errStr := stderrBuf.String()
 			if detectHarnessRefusal(outStr, errStr) {
+				metrics := s.buildFailedMetrics(outStr, tc.CanonicalModel, time.Since(t0), "refusal")
 				return runner.TurnResult{
 					Outcome:     runner.OutcomeRefusal,
 					ErrorKind:   "refusal",
 					ErrorDetail: "harness reported safety refusal",
-					Calls:       []runner.CallMetrics{{RespondingModel: tc.CanonicalModel, LatencyMs: ms, ErrorKind: "refusal"}},
+					Calls:       []runner.CallMetrics{metrics},
 				}, nil
 			}
 			errKind := "harness_no_action"
@@ -463,14 +523,36 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 				errKind = "harness_exit"
 				detail = fmt.Sprintf("harness exited (%v): %s", waitErr, strings.TrimSpace(errStr))
 			}
+			metrics := s.buildFailedMetrics(outStr, tc.CanonicalModel, time.Since(t0), errKind)
 			return runner.TurnResult{
 				Outcome:     runner.OutcomeValidation,
 				ErrorKind:   errKind,
 				ErrorDetail: detail,
-				Calls:       []runner.CallMetrics{{RespondingModel: tc.CanonicalModel, LatencyMs: ms, ErrorKind: errKind}},
+				Calls:       []runner.CallMetrics{metrics},
 			}, nil
 		}
 	}
+}
+
+func (s *Sandbox) buildFailedMetrics(stdout, fallbackModel string, elapsed time.Duration, errKind string) runner.CallMetrics {
+	metrics := runner.CallMetrics{
+		RespondingModel: fallbackModel,
+		LatencyMs:       elapsed.Milliseconds(),
+		ErrorKind:       errKind,
+	}
+	if parsed := parseHarnessOutput(stdout); parsed != nil {
+		if parsed.RespondingModel != "" {
+			metrics.RespondingModel = parsed.RespondingModel
+		}
+		if parsed.UsageKnown {
+			metrics.PromptTokens = parsed.PromptTokens
+			metrics.CachedTokens = parsed.CachedTokens
+			metrics.CacheWriteTokens = parsed.CacheWriteTokens
+			metrics.CompletionTokens = parsed.CompletionTokens
+			metrics.UsageKnown = true
+		}
+	}
+	return metrics
 }
 
 func (s *Sandbox) buildActedResult(prep *SeatPrep, stdout string, status host.SeatStatus, elapsed time.Duration) runner.TurnResult {
@@ -618,14 +700,15 @@ func parseHarnessOutput(stdout string) *parsedHarnessOutput {
 			if u.CacheWriteTokens != nil {
 				out.CacheWriteTokens = *u.CacheWriteTokens
 			}
+			// Per agy headless docs (input_tokens + output_tokens == total_tokens),
+			// output_tokens already includes thinking_tokens; do not double-count them.
 			var comp int64
 			if u.OutputTokens != nil {
-				comp += *u.OutputTokens
+				comp = *u.OutputTokens
 			} else if u.CompletionTokens != nil {
-				comp += *u.CompletionTokens
-			}
-			if u.ThinkingTokens != nil {
-				comp += *u.ThinkingTokens
+				comp = *u.CompletionTokens
+			} else if u.ThinkingTokens != nil {
+				comp = *u.ThinkingTokens
 			}
 			out.CompletionTokens = comp
 		}

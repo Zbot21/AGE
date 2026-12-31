@@ -106,6 +106,7 @@ type RunnerStore interface {
 	LatestSeatNotebookAtOrBefore(actorID string, maxStep uint64) (SeatNotebookRow, bool, error)
 	RunnerSeats(upToStep uint64) ([]RunnerSeatRow, error)
 	TotalTelemetryCostMicroUSD() (int64, error)
+	LastActorActionBasisStep(actorID string) (uint64, bool, error)
 }
 
 // WriteRunner persists runner telemetry, notebooks, and seat records in a single
@@ -255,6 +256,23 @@ func (s *SQLite) RunnerSeats(upToStep uint64) ([]RunnerSeatRow, error) {
 		return v, r.Scan(asInt(&v.FromStep), &v.ActorID, &v.RunnerKind, &v.RequestedModel, &v.ParamsJSON, &v.MemoryMode, &v.PromptVersion)
 	}, `SELECT from_step, actor_id, runner_kind, requested_model, params_json, memory_mode, prompt_version
 		FROM runner_seats WHERE from_step <= ? ORDER BY from_step, actor_id`, int64(upToStep))
+}
+
+// LastActorActionBasisStep returns the basis_step of actorID's most recent
+// non-rejected action in input_log. Used on resume so the actor skips old
+// chronicle events it already observed while still seeing the outcome of its last move.
+func (s *SQLite) LastActorActionBasisStep(actorID string) (uint64, bool, error) {
+	var basis uint64
+	err := s.db.QueryRow(`SELECT basis_step FROM input_log
+		WHERE actor_id = ? AND kind IN ('action', 'bot_action') AND status <> 'rejected'
+		ORDER BY arrival_seq DESC LIMIT 1`, actorID).Scan(asInt(&basis))
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return basis, true, nil
 }
 
 // TotalTelemetryCostMicroUSD returns the sum of non-NULL estimated_cost_microusd across runner_telemetry.

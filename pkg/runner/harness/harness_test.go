@@ -20,6 +20,7 @@ import (
 	"github.com/Zbot21/AGE/pkg/runner/harness"
 	"github.com/Zbot21/AGE/pkg/runtime/starlark"
 	"github.com/Zbot21/AGE/pkg/store"
+	"github.com/Zbot21/AGE/pkg/transport/host"
 )
 
 const monbattleDir = "../../../cartridges/monbattle"
@@ -166,6 +167,30 @@ func runFakeHarness(mode string) int {
 		fmt.Fprintln(os.Stderr, "no legal affordance")
 		return 5
 	}
+	if mode == "play_after_delay" {
+		delayMs, _ := strconv.Atoi(os.Getenv("FAKE_DELAY_MS"))
+		if delayMs > 0 {
+			time.Sleep(time.Duration(delayMs) * time.Millisecond)
+		}
+		// Submit action (may block waiting on opponent if simultaneous!), then print usage + note.
+		args["request_id"] = reqID
+		args["basis_step"] = step
+		args["rationale"] = "Delayed harness move for simultaneous test."
+		reply, err := client.CallTool(ctx, verb, args)
+		if err != nil || reply.IsError {
+			fmt.Fprintf(os.Stderr, "delayed call tool failed: err=%v reply=%+v\n", err, reply)
+			return 6
+		}
+		out, _ := json.Marshal(map[string]any{
+			"model":             "delayed-cli",
+			"prompt_tokens":     300,
+			"completion_tokens": 50,
+			"notebook_update":   fmt.Sprintf("delayed-note-%s-s%d", os.Getenv("AGE_ACTOR_ID"), step),
+		})
+		fmt.Println(string(out))
+		return 0
+	}
+
 	args["request_id"] = reqID
 	args["basis_step"] = step
 	args["rationale"] = "Harness CLI picked the legal opening move for the audience."
@@ -179,11 +204,38 @@ func runFakeHarness(mode string) int {
 	if mode == "play_and_hang" {
 		// Attempt a 2nd action right away (using step+1 if step 1 committed!) to prove
 		// Host's single-action turn gate actively rejects it with turn_already_taken!
-		args["request_id"] = reqID + "-second"
+		if mode == "play_after_delay" {
+		delayMs, _ := strconv.Atoi(os.Getenv("FAKE_DELAY_MS"))
+		if delayMs > 0 {
+			time.Sleep(time.Duration(delayMs) * time.Millisecond)
+		}
+		// Submit action (may block waiting on opponent if simultaneous!), then print usage + note.
+		args["request_id"] = reqID
+		args["basis_step"] = step
+		args["rationale"] = "Delayed harness move for simultaneous test."
+		reply, err := client.CallTool(ctx, verb, args)
+		if err != nil || reply.IsError {
+			fmt.Fprintf(os.Stderr, "delayed call tool failed: err=%v reply=%+v\n", err, reply)
+			return 6
+		}
+		out, _ := json.Marshal(map[string]any{
+			"model":             "delayed-cli",
+			"prompt_tokens":     300,
+			"completion_tokens": 50,
+			"notebook_update":   fmt.Sprintf("delayed-note-%s-s%d", os.Getenv("AGE_ACTOR_ID"), step),
+		})
+		fmt.Println(string(out))
+		return 0
+	}
+
+	args["request_id"] = reqID + "-second"
 		args["basis_step"] = reply.State.Step
 		reply2, _ := client.CallTool(ctx, verb, args)
 		if secondReport := os.Getenv("FAKE_SECOND_ACTION_FILE"); secondReport != "" {
-			_ = os.WriteFile(secondReport, []byte(reply2.Raw), 0o600)
+			if f, ferr := os.OpenFile(secondReport, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+				_, _ = f.WriteString(reply2.Raw + "\n")
+				_ = f.Close()
+			}
 		}
 		// Deliberately refuse to exit after submitting 1 action.
 		time.Sleep(time.Hour)
@@ -417,7 +469,7 @@ cartridge: %s
 save: %s
 seed: 42
 stop:
-  max_steps: 1
+  max_steps: 2
 backends:
   hanging_cli:
     kind: harness:cmd
@@ -459,29 +511,184 @@ seats:
 		t.Fatal(err)
 	}
 	t0 := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	res, err := orch.Run(ctx)
 	elapsed := time.Since(t0)
 	e.Close()
 	sf.Close()
-	if err != nil || !res.Paused || res.Step != 1 {
-		t.Fatalf("expected clean pause at step 1, got res=%+v err=%v", res, err)
+	if err != nil || !res.Paused || res.Step != 2 {
+		t.Fatalf("expected clean pause at step 2, got res=%+v err=%v", res, err)
 	}
-	// If it had waited for the 25s turn_timeout instead of host-status-driven completion
-	// (5s postSubmitGrace), elapsed would be >= 25s.
-	if elapsed > 12*time.Second {
+	// Each step waits only postSubmitGrace (~5s), never the 25s turn_timeout.
+	if elapsed > 16*time.Second {
 		t.Errorf("harness turn did not complete promptly on host status transition: took %v", elapsed)
 	}
-	// Verify Host's single-action turn gate actively rejected the subprocess's 2nd move attempt!
+	// Verify Host's single-action turn gate actively rejected the subprocess's 2nd move attempt
+	// with turn_already_taken (server is still alive on step 1 -> step 2)!
 	secondRaw, err := os.ReadFile(secondFile)
 	if err != nil {
 		t.Fatalf("expected subprocess to record 2nd action attempt result: %v", err)
 	}
-	if !strings.Contains(string(secondRaw), "turn_already_taken") && !strings.Contains(string(secondRaw), "run_stopped") {
-		t.Errorf("expected 2nd action attempt to be rejected by turn gate, got: %s", string(secondRaw))
+	if !strings.Contains(string(secondRaw), "turn_already_taken") {
+		t.Errorf("expected 2nd action attempt to be rejected with turn_already_taken, got: %s", string(secondRaw))
 	}
 	verifySave(t, dbPath)
+}
+
+func TestHarnessPendingPeerWaitAndMaxConcurrent1PreservesUsageAndNotes(t *testing.T) {
+	exe := testBinaryPath(t)
+	t.Setenv("FAKE_HARNESS_MODE", "play_after_delay")
+
+	// 1. Direct Sandbox test: PostSubmitGrace=100ms, peer stays SeatPending for 500ms
+	// before settling to SeatCommitted, then harness prints usage+note 40ms later.
+	// Proves PostSubmitGrace starts ONLY after SeatCommitted (never killing during pending peer wait!).
+	t.Run("pending_does_not_start_post_submit_grace", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "slow_peer_harness.sh")
+		script := `#!/bin/sh
+sleep 0.55
+echo '{"model":"m","prompt_tokens":200,"completion_tokens":40,"notebook_update":"survived-slow-peer"}'
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		var slotReleasedAt time.Duration
+		sb := &harness.Sandbox{
+			KillGrace:       150 * time.Millisecond,
+			WaitDelay:       200 * time.Millisecond,
+			PollInterval:    20 * time.Millisecond,
+			PostSubmitGrace: 100 * time.Millisecond,
+		}
+		tc := &runner.TurnContext{
+			ActorID:       "p1",
+			Role:          "player",
+			RequestID:     "p1-s0",
+			MCPURL:        "http://127.0.0.1:1",
+			BearerToken:   "tok",
+			TurnTimeout:   2 * time.Second,
+			ActionTimeout: 2 * time.Second,
+			AcquireSlot: func(ctx context.Context) (func(), error) {
+				return func() {
+					if slotReleasedAt == 0 {
+						slotReleasedAt = time.Since(start)
+					}
+				}, nil
+			},
+			CheckSeatStatus: func() (host.SeatStatus, error) {
+				d := time.Since(start)
+				if d < 50*time.Millisecond {
+					return host.SeatMissing, nil
+				}
+				if d < 500*time.Millisecond {
+					return host.SeatPending, nil
+				}
+				return host.SeatCommitted, nil
+			},
+		}
+		res, err := sb.Run(context.Background(), tc, func(prep *harness.SeatPrep) (harness.Invocation, error) {
+			return harness.Invocation{Command: scriptPath}, nil
+		})
+		if err != nil || res.Outcome != runner.OutcomeActed {
+			t.Fatalf("expected OutcomeActed, got res=%+v err=%v", res, err)
+		}
+		if slotReleasedAt == 0 || slotReleasedAt > 250*time.Millisecond {
+			t.Errorf("backend slot was not freed promptly on SeatPending! released at %v", slotReleasedAt)
+		}
+		if len(res.Calls) != 1 || !res.Calls[0].UsageKnown || res.Calls[0].PromptTokens != 200 || res.Calls[0].CompletionTokens != 40 {
+			t.Errorf("usage lost during slow peer wait: %+v", res.Calls)
+		}
+		if res.NotebookUpdate == nil || *res.NotebookUpdate != "survived-slow-peer" {
+			t.Errorf("notebook lost during slow peer wait: %v", res.NotebookUpdate)
+		}
+	})
+
+	// 2. End-to-end simultaneous match with max_concurrent: 1 and two harness seats
+	// where the second seat takes 500ms: proves p1 releases the slot on SeatPending
+	// so p2 runs right away and BOTH seats preserve their usage and notebooks!
+	t.Run("max_concurrent_1_both_harnesses_preserve_usage_and_notes", func(t *testing.T) {
+		t.Setenv("FAKE_DELAY_MS", "250")
+		dbPath := filepath.Join(t.TempDir(), "max_conc1_harness.sqlite")
+		cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+action_timeout: 5s
+stop:
+  max_steps: 1
+pricing:
+  delayed-cli: { input: 1.00, cached_input: 0.0, cache_write: 0.0, output: 10.00 }
+backends:
+  shared_cli:
+    kind: harness:cmd
+    command: %s
+    max_concurrent: 1
+    pass_env: ["FAKE_HARNESS_MODE", "FAKE_DELAY_MS"]
+    args_template: ["-test.run=^TestHelperHarnessProcess$"]
+seats:
+  p1: { role: player, backend: shared_cli, model: delayed-cli, turn_timeout: 15s }
+  p2: { role: player, backend: shared_cli, model: delayed-cli, turn_timeout: 15s }
+`, monbattleDir, dbPath, exe)
+
+		cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := engine.New(sf, cart, []abi.ActorRecord{
+			{ActorID: "p1", Role: "player"},
+			{ActorID: "p2", Role: "player"},
+		}, engine.Options{FlushEvery: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, err := orch.Run(ctx)
+		elapsed := time.Since(t0)
+		e.Close()
+		sf.Close()
+		if err != nil || !res.Paused || res.Step != 1 {
+			t.Fatalf("max_concurrent=1 harness run failed: res=%+v err=%v", res, err)
+		}
+		// Must finish quickly (~0.6s), NOT stall 5s waiting for postSubmitGrace!
+		if elapsed > 3*time.Second {
+			t.Errorf("max_concurrent=1 harness stalled on pending seat: took %v", elapsed)
+		}
+		ro, err := store.OpenSQLite(dbPath, store.SQLiteOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ro.Close()
+		tel, _ := ro.RunnerTelemetry(0, 10)
+		if len(tel) != 2 {
+			t.Fatalf("expected 2 telemetry rows, got %d", len(tel))
+		}
+		for _, r := range tel {
+			if r.PromptTokens != 300 || r.CompletionTokens != 50 || r.EstimatedCostMicroUSD == nil || *r.EstimatedCostMicroUSD != 800 {
+				t.Errorf("seat %s lost usage/cost under max_concurrent=1: %+v", r.ActorID, r)
+			}
+		}
+		for _, id := range []string{"p1", "p2"} {
+			nb, ok, _ := ro.LatestSeatNotebook(id)
+			if !ok || !strings.Contains(nb.Content, "delayed-note-"+id) {
+				t.Errorf("seat %s lost notebook under max_concurrent=1: ok=%v nb=%+v", id, ok, nb)
+			}
+		}
+	})
 }
 
 func TestHarnessSlowAgyEnvelopeAndUsagePreserved(t *testing.T) {
@@ -551,13 +758,13 @@ seats:
 		t.Fatalf("expected 1 telemetry row, got %d err=%v", len(tel), err)
 	}
 	row := tel[0]
-	// Real agy stream-json usage: input=500, cached=100, output=80+thinking=20 => completion=100.
-	// Cost = uncached(400)*1.00 + cached(100)*0.25 + completion(100)*10.00 = 400 + 25 + 1000 = 1425 microUSD.
-	if row.PromptTokens != 500 || row.CachedTokens != 100 || row.CompletionTokens != 100 {
+	// Real agy stream-json usage: input=500, cached=100, output=80 (already includes thinking=20!).
+	// Cost = uncached(400)*1.00 + cached(100)*0.25 + completion(80)*10.00 = 400 + 25 + 800 = 1225 microUSD.
+	if row.PromptTokens != 500 || row.CachedTokens != 100 || row.CompletionTokens != 80 {
 		t.Errorf("lost agy usage fields: %+v", row)
 	}
-	if row.EstimatedCostMicroUSD == nil || *row.EstimatedCostMicroUSD != 1425 {
-		t.Errorf("expected cost=1425 microUSD, got %v", row.EstimatedCostMicroUSD)
+	if row.EstimatedCostMicroUSD == nil || *row.EstimatedCostMicroUSD != 1225 {
+		t.Errorf("expected cost=1225 microUSD, got %v", row.EstimatedCostMicroUSD)
 	}
 	nb, ok, err := ro.LatestSeatNotebook("p1")
 	if err != nil || !ok || nb.Content != "agy-note-preserved" {

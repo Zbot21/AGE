@@ -49,7 +49,7 @@ func TestFlagConfigAndConfigJSON(t *testing.T) {
 	}
 
 	// Reject floats strictly in --config-json!
-	wantText(t, age(t, 1, "", "run", scarredWorld, "--seed", "42", "--memory-only", "--config-json", `{"ore": 200.5}`,
+	wantText(t, age(t, 2, "", "run", scarredWorld, "--seed", "42", "--memory-only", "--config-json", `{"ore": 200.5}`,
 		"--actor", "asher:polity=bot:digger", "--actor", "brin:polity=bot:digger"), "floating-point")
 	// Reject using both --config and --config-json.
 	wantText(t, age(t, 2, "", "run", monbattle, "--seed", "42", "--memory-only", "--config", cfgWeather, "--config-json", `{}`,
@@ -153,6 +153,8 @@ seats:
 		t.Fatal(err)
 	}
 	wantText(t, age(t, 1, "", "run", missingKeyYAML, "--memory-only"), "MISSING_KEY_FOR_AGE_TEST")
+	// 2c. Bot-only override MUST succeed even when the YAML defines providers whose api_key_env is unset!
+	wantText(t, age(t, 0, "", "run", missingKeyYAML, "--override-player-runners", "bot:greedy", "--memory-only"), "ended: ")
 
 	// 3. --override-player-runners bot:greedy replaces ONLY non-external player seats,
 	// NEVER clobbering external DM seat (token is minted & printed), and completes match!

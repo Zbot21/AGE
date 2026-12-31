@@ -1002,9 +1002,11 @@ func TestResumeDoesNotReplayOldChronicleAndBoundsLargeHistory(t *testing.T) {
 		t.Errorf("expected newest event seq=200 to be preserved, got %d", bounded[len(bounded)-1].Seq)
 	}
 
-	// 2. Resume at step 2: first resumed turn must NOT receive step 1-2 events as "new".
-	var firstResumedChronicleLen atomic.Int32
-	firstResumedChronicleLen.Store(-1)
+	// 2. Resume at step 2: first resumed turn must skip step 1 events (already seen
+	// before pausing at step 2) while STILL delivering step 2's events (the outcome
+	// of p1's last move at basisStep=1)!
+	var capturedMu sync.Mutex
+	var firstResumedEvents []store.ActorEvent
 	var captureChronicle atomic.Bool
 
 	mockKind := "mock-resume-chronicle"
@@ -1013,7 +1015,9 @@ func TestResumeDoesNotReplayOldChronicleAndBoundsLargeHistory(t *testing.T) {
 		prefix: "m",
 		onTurn: func(ctx context.Context, tc *runner.TurnContext) (runner.TurnResult, error) {
 			if captureChronicle.CompareAndSwap(true, false) {
-				firstResumedChronicleLen.Store(int32(len(tc.Chronicle)))
+				capturedMu.Lock()
+				firstResumedEvents = slices.Clone(tc.Chronicle)
+				capturedMu.Unlock()
 			}
 			return pickMonbattleMove(ctx, tc, "Testing resume chronicle cursor.", ""), nil
 		},
@@ -1066,7 +1070,8 @@ seats:
 	e1.Close()
 	sf.Close()
 
-	// Resume at step 2 with max_steps: 3 and verify first turn sees 0 old events!
+	// Resume at step 2 with max_steps: 3 and verify first turn sees ONLY step 2's
+	// events (outcome of p1's last move) and ZERO step 1 events!
 	captureChronicle.Store(true)
 	cfg2, err := runner.ParseConfig([]byte(strings.Replace(yaml1, "max_steps: 2", "max_steps: 3", 1)), ".")
 	if err != nil {
@@ -1090,8 +1095,16 @@ seats:
 	e2.Close()
 	sf2.Close()
 
-	if got := firstResumedChronicleLen.Load(); got != 0 {
-		t.Errorf("first turn after resume presented %d old chronicle events as new (want 0)", got)
+	capturedMu.Lock()
+	evs := firstResumedEvents
+	capturedMu.Unlock()
+	if len(evs) == 0 {
+		t.Fatalf("first turn after resume missed step 2 outcome events (got 0 events)")
+	}
+	for _, ev := range evs {
+		if ev.Step < 2 {
+			t.Errorf("first turn after resume replayed old step %d event as new: %+v", ev.Step, ev)
+		}
 	}
 }
 

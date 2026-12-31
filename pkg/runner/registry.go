@@ -67,6 +67,7 @@ type TurnContext struct {
 	CanonicalModel   string
 	Params           map[string]any
 	TurnTimeout      time.Duration
+	ActionTimeout    time.Duration
 	Rules            string
 	State            abi.StateSnapshot
 	StateJSON        string

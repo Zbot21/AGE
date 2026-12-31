@@ -28,9 +28,6 @@ func NewGemini(name string, cfg runner.BackendConfig, _ runner.FactoryOptions) (
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = defaultGeminiBaseURL
 	}
-	if cfg.APIKeyEnv != "" && os.Getenv(cfg.APIKeyEnv) == "" {
-		return nil, fmt.Errorf("backend %q (gemini): environment variable %s is not set", name, cfg.APIKeyEnv)
-	}
 	return &GeminiRunner{
 		name:   name,
 		cfg:    cfg,

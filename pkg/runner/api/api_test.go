@@ -840,21 +840,82 @@ seats:
 	verifySave(t, dbPath)
 }
 
-func TestAPIRetryAfterHonoredAndMissingKeyFailsFast(t *testing.T) {
-	// 1. Missing api_key_env fails fast when constructing runners.
-	if _, err := runner.NewRunner("oa", runner.BackendConfig{
-		Kind:      "openai-compat",
-		BaseURL:   "http://127.0.0.1:1/v1",
-		APIKeyEnv: "DEFINITELY_UNSET_API_KEY_12345",
-	}, runner.FactoryOptions{}); err == nil || !strings.Contains(err.Error(), "DEFINITELY_UNSET_API_KEY_12345") {
-		t.Fatalf("expected missing api_key_env error for openai-compat, got %v", err)
-	}
-	if _, err := runner.NewRunner("gm", runner.BackendConfig{
-		Kind:      "gemini",
-		APIKeyEnv: "DEFINITELY_UNSET_GEMINI_KEY_12345",
-	}, runner.FactoryOptions{}); err == nil || !strings.Contains(err.Error(), "DEFINITELY_UNSET_GEMINI_KEY_12345") {
-		t.Fatalf("expected missing api_key_env error for gemini, got %v", err)
-	}
+func TestAPIRetryAfterHonoredAndCappedWhenExcessive(t *testing.T) {
+	// 1. Excessive Retry-After (3600s) with turn_timeout: 1s must NOT stall the run!
+	// It logs the exceeded cap and marks the seat failed immediately.
+	t.Run("excessive_retry_after_fails_fast", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"message":"try again in 1 hour"}}`))
+		}))
+		defer srv.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "retry_cap.sqlite")
+		cfgYAML := fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop:
+  max_steps: 1
+backends:
+  busy:
+    kind: openai-compat
+    base_url: %s/v1
+seats:
+  p1: { role: player, backend: busy, model: busy-model, turn_timeout: 1s }
+  p2: { role: player, backend: bot:greedy }
+on_failure:
+  retries: 3
+  then: default_action
+`, monbattleDir, dbPath, srv.URL)
+		cfg, err := runner.ParseConfig([]byte(cfgYAML), ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf, err := store.CreateSQLite(dbPath, store.Meta{WorldSeed: 42}, store.SQLiteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := engine.New(sf, cart, []abi.ActorRecord{
+			{ActorID: "p1", Role: "player"},
+			{ActorID: "p2", Role: "player"},
+		}, engine.Options{FlushEvery: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logBuf bytes.Buffer
+		orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{Log: &logBuf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := orch.Run(ctx)
+		elapsed := time.Since(t0)
+		e.Close()
+		sf.Close()
+		if err != nil || !res.Paused || res.Step != 1 {
+			t.Fatalf("expected immediate failure-barrier advance at step 1, got res=%+v err=%v", res, err)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Errorf("excessive Retry-After stalled the run for %v!", elapsed)
+		}
+		if calls.Load() != 1 {
+			t.Errorf("expected 1 call before failing on excessive Retry-After, got %d", calls.Load())
+		}
+		if !strings.Contains(logBuf.String(), "Retry-After") || !strings.Contains(logBuf.String(), "exceeding cap") {
+			t.Errorf("expected log explaining capped Retry-After, got:\n%s", logBuf.String())
+		}
+	})
 
 	// 2. HTTP 429 with Retry-After: 1 must actually wait >= ~900ms before retrying (never hammer in 10ms!).
 	var calls atomic.Int32
