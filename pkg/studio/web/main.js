@@ -302,18 +302,21 @@ app.setFollow = (on) => {
 
 function watch() {
   const source = stream();
+  let trouble = null; // with the stream, and over with the next tick
+  const lost = (message) => fail(new Error(trouble = message));
   source.addEventListener("tick", (ev) => {
     if (S.run !== "base") return;
     const t = JSON.parse(ev.data);
     S.latest = { step: t.latest_step, time: t.latest_time };
-    if (S.trouble === "the live stream is gone") S.trouble = "";
+    if (S.trouble === trouble) S.trouble = "";
+    trouble = null;
     parts.timeline.renew();
     parts.drawer.live();
     if (S.follow) app.go(t.latest_step);
     renew();
   });
-  source.addEventListener("trouble", (ev) => fail(new Error(JSON.parse(ev.data).message)));
-  source.onerror = () => fail(new Error("the live stream is gone"));
+  source.addEventListener("trouble", (ev) => lost(JSON.parse(ev.data).message));
+  source.onerror = () => lost("the live stream is gone");
 }
 
 // ---- start ----

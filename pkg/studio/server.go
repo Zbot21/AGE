@@ -203,9 +203,15 @@ func (s *Server) known(hostport string) bool {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Zone() == ""
 	}
-	// Whoever opens Studio to a network may call the machine by any name.
-	return s.exposed && host != "" && !strings.ContainsFunc(host, func(c rune) bool {
+	// Whoever opens Studio to a network may call the machine by the names that such a
+	// network gives out, which are none that a site of the internet can have.
+	if !s.exposed || host == "" || strings.ContainsFunc(host, func(c rune) bool {
 		return c != '.' && c != '-' && c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z')
+	}) {
+		return false
+	}
+	return !strings.Contains(host, ".") || slices.ContainsFunc([]string{".local", ".lan", ".internal", ".home.arpa"}, func(end string) bool {
+		return strings.HasSuffix(strings.ToLower(host), end)
 	})
 }
 

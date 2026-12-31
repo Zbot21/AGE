@@ -246,7 +246,7 @@ func (s *Server) frame(req *http.Request) (any, error) {
 		return nil, err
 	}
 	if gate {
-		if out.Gate, err = r.gate(step); err != nil {
+		if out.Gate, err = r.gate(step, l.actor); err != nil {
 			return nil, err
 		}
 	}
@@ -459,7 +459,7 @@ func seenChannel(e *abi.Entity) channel {
 	p := e.Props
 	out := channel{ID: e.ID, Name: p["name"].String, Visibility: p["visibility_mode"].String, History: p["history_policy"].String, Locked: p["locked"].Bool,
 		Members: []string{}, Messages: []message{}, More: p["truncated"].Bool}
-	for _, id := range p["members"].List {
+	for _, id := range p["members"].List[:min(len(p["members"].List), maxActors)] {
 		out.Members = append(out.Members, id.String)
 	}
 	list := p["messages"].List
@@ -535,7 +535,7 @@ func (r *run) actions(l lens, step uint64, rebuild bool) ([]action, bool, error)
 		if !a.Pending() {
 			out[i].ResolvedStep = &a.ResolvedStep
 		}
-		for _, v := range a.Reads {
+		for _, v := range a.Reads[max(0, len(a.Reads)-readsMost):] { // the latest
 			out[i].Reads = append(out[i].Reads, read{v.Step, v.URI, v.Query})
 		}
 		if out[i].Verification, err = r.VerifyView(&a.InputRow, false); err != nil {

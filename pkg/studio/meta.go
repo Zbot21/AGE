@@ -9,6 +9,7 @@ import (
 
 const (
 	maxActors  = 1000
+	readsMost  = 200 // of an action
 	maxSpans   = 200
 	maxBuckets = 5000
 
@@ -197,14 +198,15 @@ type seat struct {
 	Submitted bool     `json:"submitted"` // an action is waiting to be run
 }
 
-func (r *run) gate(step uint64) (*gateAnswer, error) {
+// gate tells whom the run waits for, or only whether an actor is one of them.
+func (r *run) gate(step uint64, actorID string) (*gateAnswer, error) {
 	g, awaited, err := r.GateNow(step)
 	if err != nil {
 		return nil, err
 	}
 	out := &gateAnswer{Status: g.Status, StepKind: g.StepKind, EndReason: g.EndReason, Awaited: []seat{}}
 	for _, a := range awaited {
-		if len(a.AllowedVerbs) == 0 { // may only watch, or send controls
+		if len(a.AllowedVerbs) == 0 || actorID != "" && a.ActorID != actorID { // the first may only watch, or send controls
 			continue
 		}
 		if out.Total++; out.Total <= maxActors {

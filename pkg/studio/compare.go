@@ -92,9 +92,10 @@ type (
 		Fork     *sideHead `json:"fork"`
 	}
 	sideHead struct {
-		Step        uint64 `json:"step"`
-		Events      uint32 `json:"events"`
-		MaxSalience int32  `json:"max_salience"`
+		Step uint64 `json:"step"`
+		// Of the raw world, so they are left out for the lens of an actor.
+		Events      *uint32 `json:"events,omitempty"`
+		MaxSalience *int32  `json:"max_salience,omitempty"`
 	}
 	currentPair struct {
 		pairAnswer
@@ -115,13 +116,16 @@ type (
 	}
 )
 
-func (al *alignment) pair(i int) pairAnswer {
+func (al *alignment) pair(i int, raw bool) pairAnswer {
 	p := &al.places[i]
 	out := pairAnswer{Position: i, Time: p.time, StepKind: al.kinds[p.kind], Index: int(p.index),
 		Common: p.step[0] >= 0 && uint64(p.step[0]) <= al.about.ForkStep && p.step[0] == p.step[1]}
 	for side, to := range []**sideHead{&out.Base, &out.Fork} {
 		if p.step[side] >= 0 {
-			*to = &sideHead{uint64(p.step[side]), p.events[side], p.salience[side]}
+			*to = &sideHead{Step: uint64(p.step[side])}
+			if raw {
+				(*to).Events, (*to).MaxSalience = &p.events[side], &p.salience[side]
+			}
 		}
 	}
 	return out
@@ -158,7 +162,8 @@ func (s *Server) compare(req *http.Request) (any, error) {
 	if at < 0 {
 		return nil, &failure{http.StatusNotFound, "no_such_step", "the run has not come to this step"}
 	}
-	now := currentPair{pairAnswer: al.pair(at)}
+	raw := actorID == ""
+	now := currentPair{pairAnswer: al.pair(at, raw)}
 	for i, to := range []**summary{&now.BaseFrame, &now.ForkFrame} {
 		if step := al.places[at].step[i]; step >= 0 {
 			if *to, err = s.runs[i].summary(actorID, uint64(step), al.kinds[al.places[at].kind]); err != nil {
@@ -169,9 +174,15 @@ func (s *Server) compare(req *http.Request) (any, error) {
 	}
 	pairs := []pairAnswer{}
 	for i := max(0, at-window); i <= min(at+window, len(al.places)-1); i++ {
-		pairs = append(pairs, al.pair(i))
+		pairs = append(pairs, al.pair(i, raw))
 	}
-	return map[string]any{"about": al.about, "total": len(al.places), "current": now, "pairs": pairs}, nil
+	about := any(al.about)
+	if !raw { // nor how it ends, or who the others are
+		mine := slices.Clone(al.about.Causes)
+		mine = slices.DeleteFunc(mine, func(c story.ForkCause) bool { return c.ActorID != "" && c.ActorID != actorID })
+		about = map[string]any{"fork_step": al.about.ForkStep, "fork_note": al.about.ForkNote, "lineage": al.about.Lineage, "fork_causes": nonNil(mine)}
+	}
+	return map[string]any{"about": about, "total": len(al.places), "current": now, "pairs": pairs}, nil
 }
 
 func (r *run) summary(actorID string, step uint64, kind string) (*summary, error) {

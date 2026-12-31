@@ -96,12 +96,13 @@ export class Timeline {
 
   async load() {
     const { S } = this.app, [from, to] = this.span();
-    const run = S.run, n = Math.max(20, Math.floor((this.canvas.clientWidth || 900) / 4));
+    const turn = this.turn = (this.turn ?? 0) + 1, run = S.run, n = Math.max(20, Math.floor((this.canvas.clientWidth || 900) / 4));
     try {
       const { buckets } = await get("timeline/buckets", { run, from, to, buckets: n });
-      if (run !== S.run) return;
+      if (turn !== this.turn || run !== S.run) return;
       this.buckets = buckets;
     } catch (err) {
+      if (turn !== this.turn) return;
       S.trouble = err.message;
     }
     this.draw();

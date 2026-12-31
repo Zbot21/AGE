@@ -251,6 +251,13 @@ func TestPeersAreStripped(t *testing.T) {
 	if ghost := s.frame("step=10&lens=actor:ghost"); len(ghost.Actions) != 0 {
 		t.Errorf("%+v", ghost.Actions)
 	}
+	// Nor is it told who else has yet to act, or has.
+	if g := s.frame("step=9&gate=1").Gate; g.Total != 3 || !g.Awaited[2].Submitted {
+		t.Errorf("%+v", g)
+	}
+	if g := s.frame("step=9&gate=1&lens=actor:ghost").Gate; g.Total != 1 || len(g.Awaited) != 1 || g.Awaited[0].ActorID != "ghost" {
+		t.Errorf("%+v", g)
+	}
 	// Whom else an event was shown to is no news to an actor.
 	for _, ev := range s.events("at_step=20&lens=actor:hero").Events {
 		if ev.Visibility != nil || ev.TrueSender != nil || ev.Forged || ev.Type == "message_forged" {
@@ -611,7 +618,7 @@ func TestUnknownHost(t *testing.T) {
 	if s.Exposed() || !open.Exposed() {
 		t.Error("which addresses others can reach is wrong")
 	}
-	for host, want := range map[string][2]int{"127.0.0.1:8090": {200, 200}, "localhost:8090": {200, 200}, "[::1]:8090": {200, 200}, "evil.example": {403, 200}, "evil.example;script-src *": {403, 403}, "a:1;b": {403, 403}, "": {403, 403}} {
+	for host, want := range map[string][2]int{"127.0.0.1:8090": {200, 200}, "localhost:8090": {200, 200}, "[::1]:8090": {200, 200}, "evo-x2:8090": {403, 200}, "Box.lan": {403, 200}, "evil.example:8090": {403, 403}, "x.lan.evil.example": {403, 403}, "evil.example;script-src *": {403, 403}, "a:1;b": {403, 403}, "": {403, 403}} {
 		for i, s := range []*Server{s, open} {
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest("GET", "/api/studio/meta", nil)
@@ -726,6 +733,18 @@ func TestCompareUnpaired(t *testing.T) {
 	var l answer
 	if s.into(fmt.Sprintf("compare?step_a=%d&lens=actor:brin", at+1), &l); len(l.Current.BaseFrame.Actions) != 1 || l.Current.BaseFrame.Actions[0].ActorID != "brin" {
 		t.Errorf("%+v", l.Current.BaseFrame)
+	}
+	_, body := s.get(fmt.Sprintf("compare?step_a=%d&lens=actor:brin", at+1))
+	for _, secret := range []string{`"outcome"`, `"same_outcome"`, "model-of-asher"} {
+		if strings.Contains(body, secret) {
+			t.Errorf("the lens of an actor tells %s: %s", secret, body)
+		}
+	}
+	if p := l.Current; p.Base.Events != nil || p.Base.MaxSalience != nil || !strings.Contains(body, `"fork_causes":[]`) {
+		t.Errorf("%s", body)
+	}
+	if a.Current.Base.Events == nil {
+		t.Error("the raw world has no activity")
 	}
 	s.refused("compare?step_a=9999", 404, "no_such_step")
 }
@@ -1095,6 +1114,17 @@ func TestDM(t *testing.T) {
 	var m metaAnswer
 	if s.into("meta", &m); !m.DMControls {
 		t.Error("the page is not told that it has a dm")
+	}
+
+	// Not even if the other side says it.
+	parrot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		fmt.Fprintf(w, `{"error":"unauthorized","message":"no such token: %s"}`, r.Header.Get("Authorization"))
+	}))
+	defer parrot.Close()
+	repeats := serve(t, Options{Save: run.Path, DMURL: parrot.URL, DMToken: token})
+	if code, body := repeats.post("dm/control", `{"kind":"advance"}`, nil); code != 401 || strings.Contains(body, token) || !strings.Contains(body, "***") {
+		t.Errorf("%d %s", code, body)
 	}
 
 	// A wrong token, nobody at the address, and no token at all.

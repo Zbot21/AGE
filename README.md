@@ -219,7 +219,9 @@ it and what came of it.
 - **`--cache-budget`** (512M) bounds the memory for rebuilt worlds, shared by a run and its fork.
 
 Studio has no login. Whoever can open the page sees all secrets of the run and can act as
-the dm if that is set up, so leave `--addr` on this machine unless you trust the network.
+the dm if that is set up, so leave `--addr` on this machine unless you trust the network. On a network, open it by IP
+address or by a local name such as `box` or `box.lan`: names of the internet are refused, so
+that no web page can reach it through one.
 
 ### Viewports
 

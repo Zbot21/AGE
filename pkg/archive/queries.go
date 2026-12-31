@@ -442,12 +442,28 @@ func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDep
 		}
 		root = shown[0]
 	}
+	// An actor is not told of events that it cannot see, also not that there are too
+	// many of them, so these are left out before anything is counted.
+	most := causalNodes
+	if scopes != nil {
+		most *= 50
+	}
 	nodes := map[string]CausalNode{eventID: {EventRecord: root}}
 	edges := map[CausalEdge]bool{}
 	// visit adds the events at the far ends of new edges, and returns those not seen yet.
 	visit := func(ids []string, depth int) ([]EventRecord, error) {
+		var open map[string]bool
+		if scopes != nil {
+			var err error
+			if open, err = r.visible(ids, scopes, step); err != nil {
+				return nil, err
+			}
+		}
 		var fresh []string
 		for _, id := range ids {
+			if scopes != nil && !open[id] {
+				continue
+			}
 			if _, ok := nodes[id]; ok {
 				continue
 			}
@@ -463,9 +479,6 @@ func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDep
 		for _, id := range fresh {
 			if ev, ok := found[id]; ok {
 				out = append(out, ev)
-			}
-			if scopes != nil {
-				delete(nodes, id)
 			}
 		}
 		if err == nil && scopes != nil {
@@ -493,7 +506,7 @@ func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDep
 	for depth := 1; depth <= downstreamDepth && len(front) > 0; depth++ {
 		var ids []string
 		for _, ev := range front {
-			effects, more, err := r.ix.effects(ev.Event.EventID, causalNodes)
+			effects, more, err := r.ix.effects(ev.Event.EventID, most)
 			if err != nil {
 				return g, err
 			}
@@ -502,7 +515,7 @@ func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDep
 				edges[CausalEdge{ev.Event.EventID, id}] = true
 			}
 			ids = append(ids, effects...)
-			if len(ids) > causalNodes {
+			if len(ids) > most {
 				g.Truncated = true
 				break
 			}

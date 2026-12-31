@@ -35,7 +35,7 @@ type (
 		ForkStep      uint64      `json:"fork_step"` // the last step in common
 		ForkNote      *string     `json:"fork_note"`
 		Lineage       string      `json:"lineage"` // "parent_run_id" or "state_hash": how that is known
-		Causes        []forkCause `json:"fork_causes"`
+		Causes        []ForkCause `json:"fork_causes"`
 		SameOutcome   bool        `json:"same_outcome"`
 	}
 	diffRun struct {
@@ -44,8 +44,8 @@ type (
 		TotalTime uint64        `json:"total_time"`
 		Outcome   outcomeRecord `json:"outcome"`
 	}
-	// forkCause is a recorded difference in what drove the two runs after the fork.
-	forkCause struct {
+	// ForkCause is a recorded difference in what drove the two runs after the fork.
+	ForkCause struct {
 		Kind    string    `json:"kind"`               // "model_swap" or "rule_swap"
 		ActorID string    `json:"actor_id,omitempty"` // of a model_swap
 		Base    []string  `json:"base"`               // model IDs, or cartridge hashes, one after another
@@ -156,7 +156,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &diffMeta{RecordType: "diff_meta", SchemaVersion: diffVersion, Causes: []forkCause{}}
+	m := &diffMeta{RecordType: "diff_meta", SchemaVersion: diffVersion, Causes: []ForkCause{}}
 	if a.RunID != "" && b.ParentRunID == a.RunID && b.ForkStep != nil {
 		m.Lineage, m.ForkStep, m.ForkNote = "parent_run_id", *b.ForkStep, optional(b.ForkNote)
 		x, err := base.Steps(m.ForkStep, m.ForkStep)
@@ -189,7 +189,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 	m.SameOutcome = m.Base.Outcome == m.Fork.Outcome
 
 	if x, y := rulesAfter(&a, m.ForkStep), rulesAfter(&b, m.ForkStep); !slices.Equal(x.hashes, y.hashes) {
-		m.Causes = append(m.Causes, forkCause{Kind: "rule_swap", Base: x.hashes, Fork: y.hashes, Names: [2]string{x.names, y.names}})
+		m.Causes = append(m.Causes, ForkCause{Kind: "rule_swap", Base: x.hashes, Fork: y.hashes, Names: [2]string{x.names, y.names}})
 	}
 	for _, x := range a.Actors {
 		i := slices.IndexFunc(b.Actors, func(y archive.Actor) bool { return y.ActorID == x.ActorID })
@@ -198,7 +198,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 		}
 		before, after := modelsAfter(&x, m.ForkStep), modelsAfter(&b.Actors[i], m.ForkStep)
 		if len(before) > 0 && len(after) > 0 && !slices.Equal(before, after) {
-			m.Causes = append(m.Causes, forkCause{Kind: "model_swap", ActorID: x.ActorID, Base: before, Fork: after})
+			m.Causes = append(m.Causes, ForkCause{Kind: "model_swap", ActorID: x.ActorID, Base: before, Fork: after})
 		}
 	}
 	return m, nil

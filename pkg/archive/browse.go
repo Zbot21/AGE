@@ -3,6 +3,7 @@ package archive
 import (
 	"database/sql"
 	"encoding/json"
+	"math"
 	"strings"
 
 	"github.com/Zbot21/AGE/pkg/store"
@@ -146,7 +147,7 @@ func (r *Reader) asSeen(evs []EventRecord, scopes []string) error {
 	for i := range evs {
 		causes = append(causes, evs[i].Event.CausedBy...)
 	}
-	seen, err := r.visible(causes, scopes)
+	seen, err := r.visible(causes, scopes, math.MaxUint64)
 	if err != nil {
 		return err
 	}
@@ -171,21 +172,21 @@ func (r *Reader) seen(evs []EventRecord, scopes []string, step uint64) ([]EventR
 	for i := range evs {
 		ids[i] = evs[i].Event.EventID
 	}
-	visible, err := r.visible(ids, scopes)
+	visible, err := r.visible(ids, scopes, step)
 	if err != nil {
 		return nil, err
 	}
 	var out []EventRecord
 	for _, ev := range evs {
-		if visible[ev.Event.EventID] && ev.Step <= step {
+		if visible[ev.Event.EventID] {
 			out = append(out, ev)
 		}
 	}
 	return out, r.asSeen(out, scopes)
 }
 
-// visible tells which of some events one of the scopes opens.
-func (r *Reader) visible(eventIDs, scopes []string) (map[string]bool, error) {
+// visible tells which of some events one of the scopes opens and had happened by a step.
+func (r *Reader) visible(eventIDs, scopes []string, step uint64) (map[string]bool, error) {
 	out := map[string]bool{}
 	if len(eventIDs) == 0 {
 		return out, nil
@@ -201,7 +202,7 @@ func (r *Reader) visible(eventIDs, scopes []string) (map[string]bool, error) {
 		out[id] = true
 		return err
 	}, `SELECT e.event_id FROM json_each(?) j CROSS JOIN chronicle_events e ON e.event_id = j.value
-		WHERE EXISTS (SELECT 1 FROM chronicle_scopes c WHERE c.seq = e.seq AND c.scope IN `+in+`)`, append([]any{string(list)}, args...)...)
+		WHERE e.step <= ? AND EXISTS (SELECT 1 FROM chronicle_scopes c WHERE c.seq = e.seq AND c.scope IN `+in+`)`, append([]any{string(list), int64(clamp(step))}, args...)...)
 }
 
 // HasGameEnd reports whether the run has a closing game_end event, so that Outcome

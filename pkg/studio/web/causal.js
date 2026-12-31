@@ -7,7 +7,7 @@ const W = 190, H = 44, GAPX = 56, GAPY = 12, COLUMN = 14; // most nodes shown in
 
 export class Causal {
   constructor(app, el) {
-    Object.assign(this, { app, el, id: null, key: "", up: 3, down: 3 });
+    Object.assign(this, { app, el, id: null, key: "", up: 3, down: 3, turn: 0 });
     this.title = h("span", { class: "grow" });
     this.dag = h("div", { class: "dag" });
     const depth = (name, label) => h("label", {}, label, h("select", { onchange: (ev) => { this[name] = Number(ev.target.value); this.load(); } }, [0, 1, 2, 3, 5, 10].map((n) => h("option", { value: String(n), selected: n === 3 }, String(n)))));
@@ -36,12 +36,13 @@ export class Causal {
 
   async load(key = this.key) {
     this.key = key;
+    const turn = ++this.turn;
     const { S } = this.app;
     try {
       const g = await get("causal", { run: S.run, event_id: this.id, up: this.up, down: this.down, ...(S.lens === "raw" ? {} : { lens: S.lens, at_step: S.step }) });
-      if (key === this.key) this.show(g);
+      if (turn === this.turn) this.show(g);
     } catch (err) {
-      if (key !== this.key) return;
+      if (turn !== this.turn) return;
       this.title.textContent = this.id;
       this.dag.replaceChildren(h("p", { class: "empty" }, err.code === "no_such_event" ? "This actor cannot see the event at this step." : err.message));
     }

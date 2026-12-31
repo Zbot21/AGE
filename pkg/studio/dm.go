@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -134,8 +135,16 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, path string, bo
 		return
 	}
 	if res.StatusCode >= 400 {
-		reply(w, nil, &failure{res.StatusCode, out.Error, out.Message})
+		reply(w, nil, &failure{res.StatusCode, s.hush(out.Error), s.hush(out.Message)})
 		return
 	}
+	for _, text := range []*string{&out.Status, &out.RequestID, &out.Code, &out.Error, &out.Message} {
+		*text = s.hush(*text)
+	}
 	reply(w, out, nil)
+}
+
+// hush keeps the token from the browser even if the other side repeats it.
+func (s *Server) hush(text string) string {
+	return strings.ReplaceAll(text, s.opts.DMToken, "***")
 }

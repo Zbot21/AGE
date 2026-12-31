@@ -36,6 +36,7 @@ export class Feed {
     }));
     this.bar.hidden = this.tab !== "chronicle";
     this.older.clear();
+    this.turn++;
     if (this.tab === "chronicle") this.load();
     else this.channel();
   }
@@ -97,9 +98,12 @@ export class Feed {
   }
 
   async more(id) {
+    const turn = this.turn, { step, lens, run } = this.app.S;
+    const late = () => turn !== this.turn || step !== this.app.S.step || lens !== this.app.S.lens || run !== this.app.S.run;
     const old = this.older.get(id) ?? { messages: [], next: 0 };
     try {
       const got = await get("events", this.params({ types: POSTS, limit: 1000, offset: old.next }));
+      if (late()) return;
       for (const ev of got.events) {
         const p = ev.payload;
         if (p.channel_id !== id) continue;
@@ -109,7 +113,7 @@ export class Feed {
       this.older.set(id, old);
       if (this.tab === id) this.channel();
     } catch (err) {
-      this.list.append(h("p", { class: "trouble" }, err.message));
+      if (!late()) this.list.append(h("p", { class: "trouble" }, err.message));
     }
   }
 }
