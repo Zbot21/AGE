@@ -158,13 +158,16 @@ func (r *Reader) IterEvents(filter EventFilter, fn func(EventRecord) error) erro
 	return nil
 }
 
+// ErrNoEvent is wrapped where an event is asked for that is not in the chronicle.
+var ErrNoEvent = errors.New("archive: there is no such event")
+
 // Event returns one event.
 func (r *Reader) Event(eventID string) (EventRecord, error) { return r.event(eventID) }
 
 func (r *Reader) event(eventID string) (EventRecord, error) {
 	found, err := r.events([]string{eventID})
 	if err == nil && len(found) == 0 {
-		err = fmt.Errorf("archive: there is no event %q", eventID)
+		err = fmt.Errorf("%w: %q", ErrNoEvent, eventID)
 	}
 	return found[eventID], err
 }
@@ -413,6 +416,12 @@ const causalNodes = 2000
 // CausalSubgraph follows the causes and the effects of an event for a number of
 // generations each.
 func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth int) (CausalGraph, error) {
+	return r.CausalSubgraphSeen(eventID, upstreamDepth, downstreamDepth, nil, 0)
+}
+
+// CausalSubgraphSeen is CausalSubgraph for an actor with these scopes, if there are
+// any, as of a step: it goes from one event to the next only where both can be seen.
+func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDepth int, scopes []string, step uint64) (CausalGraph, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := CausalGraph{Root: eventID}
@@ -422,6 +431,16 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 	}
 	if err := r.openIndex(); err != nil {
 		return g, err
+	}
+	shown := []EventRecord{root}
+	if scopes != nil {
+		if shown, err = r.seen(shown, scopes, step); err != nil {
+			return g, err
+		}
+		if len(shown) == 0 {
+			return g, fmt.Errorf("%w: %q", ErrNoEvent, eventID)
+		}
+		root = shown[0]
 	}
 	nodes := map[string]CausalNode{eventID: {EventRecord: root}}
 	edges := map[CausalEdge]bool{}
@@ -443,9 +462,17 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 		var out []EventRecord
 		for _, id := range fresh {
 			if ev, ok := found[id]; ok {
-				nodes[id] = CausalNode{EventRecord: ev, Depth: depth}
 				out = append(out, ev)
 			}
+			if scopes != nil {
+				delete(nodes, id)
+			}
+		}
+		if err == nil && scopes != nil {
+			out, err = r.seen(out, scopes, step)
+		}
+		for _, ev := range out {
+			nodes[ev.Event.EventID] = CausalNode{EventRecord: ev, Depth: depth}
 		}
 		return out, err
 	}

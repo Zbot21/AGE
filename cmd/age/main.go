@@ -40,6 +40,8 @@ const usage = `age runs deterministic simulations from cartridges.
           [--include-rationales] [--include-channels] [--causal-depth N]
           [--verify-views] [--reconstruct-views] [--strict-verify] [--out <file>]
   age story diff <db> <forked_db> [--format md|jsonl] [--min-salience N] [--out <file>]
+  age studio <db> [--addr <addr>] [--cache-budget 512M] [--follow] [--compare <forked_db>]
+          [--viewports-dir <dir>] [--dm-http <url> --dm-token <bearer_token>]
 
 Drivers: cli (a person at this terminal), bot:<name> (a bot of the cartridge),
 mcp-stdio (one MCP client, over standard input and output) and
@@ -64,7 +66,14 @@ are left out. --verify-views compares the hash of what each actor saw with the v
 that --record-views kept, --reconstruct-views with the views rebuilt from the rules,
 and --strict-verify fails if a kept view contradicts its own hash. story diff compares
 a run with a fork of it. Both keep an index in <db>.ageidx, which may be deleted;
-story, inspect, fork and replay never change a save file.
+story, studio, inspect, fork and replay never change a save file.
+
+studio serves a page at --addr (127.0.0.1:8090) to look through a run step by step, as
+the raw world or through the eyes of one actor. --follow keeps up with a run that is
+still going on, and --compare puts a fork beside it. --cache-budget bounds the memory
+for rebuilt worlds. --viewports-dir holds <cartridge>/hints.js and
+<cartridge>/viewport.js, which run in a sandbox. --dm-http and --dm-token, the --http
+address of a live run and the token of a dm in it, let the page act as that dm.
 
 --config and --config-json give the cartridge its options, as a JSON object
 without fractions. They are saved with the run; what they may say is up to the
@@ -95,6 +104,7 @@ type command func(args []string, in io.Reader, out, errOut io.Writer) error
 func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	commands := map[string]command{
 		"run": runCmd, "resume": resumeCmd, "replay": replayCmd, "fork": forkCmd, "inspect": inspectCmd, "story": storyCmd,
+		"studio": studioCmd,
 	}
 	if len(args) == 0 || commands[args[0]] == nil {
 		if len(args) > 0 && slices.Contains([]string{"help", "-h", "-help", "--help"}, args[0]) {

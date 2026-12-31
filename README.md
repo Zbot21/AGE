@@ -17,11 +17,13 @@ MCP and HTTP, steps in which everybody acts at once, and tools that look back at
 - `pkg/transport/host`: what those two share: who is calling, the action contract, and the loop that runs steps
 - `pkg/archive`: reads a save file, live or crashed, without changing it: past states, timelines, causes, what actors saw
 - `pkg/story`: writes a run down as Markdown or JSON lines, and compares a run with its fork
+- `pkg/studio`: serves AGE Studio, a page to look through a run step by step, as the raw world or as one actor saw it
 - `cmd/age`: the command line
 - `cartridges/monbattle`: a two-trainer battle with fog of war, a referee, spectators and a greedy bot
 - `cartridges/mafia`: a social deduction game for seven, with debates, secret votes, orders at night and false evidence
 - `cartridges/scarred_world`: two polities use up a deposit; 200 years later a successor joins over the network
 - `cartridges/scale_grid`: 100 foragers, or 200 at once, on 1k to 100k tiles, for benchmarks
+- `viewports/mafia`: draws the mafia game as a round table in Studio
 
 ```sh
 CGO_ENABLED=0 go test ./...
@@ -30,6 +32,7 @@ go test -run '^$' -bench='BenchmarkScaleRatio|BenchmarkLongHistory100k' -benchme
 go test -run '^$' -bench='BenchmarkStarlarkScaleRatio' -benchmem ./pkg/...
 go test -run '^$' -bench='BenchmarkMonbattle100Matches' -benchmem ./...
 go test -run '^$' -bench='BenchmarkSimultaneousScaleRatio' -benchmem ./...
+go test -run TestScale -v ./pkg/studio   # how long Studio takes with 100k entities, 10k steps, 1.2M events
 ```
 
 ## Playing
@@ -158,10 +161,10 @@ Two flags check what each actor had seen when it acted:
 
 `--strict-verify` exits with 1 if there is a `mismatch`, and only then.
 
-`inspect`, `story`, `fork` and `replay` open the save file read-only. A run that crashed
+`inspect`, `story`, `studio`, `fork` and `replay` open the save file read-only. A run that crashed
 keeps its last steps in a `-wal` file beside it. They are read from there, and neither
 file changes by a byte. SQLite may leave a `-shm` file, or an empty `-wal`, beside the save
-file. In a directory that cannot be written to, a temporary copy is read. The story commands keep an
+file. In a directory that cannot be written to, a temporary copy is read. `story` and `studio` keep an
 index in `<db>.ageidx`, which can be deleted at any time, or in memory if it cannot
 be written.
 
@@ -180,6 +183,85 @@ rebuilt by applying the rules again, which needs its engine and Starlark version
 limits: the log only has the step of a read, so one that fell between two actions of an
 actor in the same step is listed with the first; and when more than 256 inputs came before
 an action in its step, only the first and last 128 moments are tried to rebuild its view.
+
+### AGE Studio
+
+```sh
+./age studio match.sqlite                                  # then open http://127.0.0.1:8090
+./age studio game.sqlite --viewports-dir viewports --compare fork.sqlite
+./age studio live.sqlite --follow --dm-http http://127.0.0.1:8080 --dm-token "$DM_TOKEN"
+```
+
+The page has the timeline at the bottom, what happened and what was said on the left, the
+world in the middle, and who acted and why on the right. It needs no internet and no build.
+
+| Key | |
+| :-- | :-- |
+| ← and → | one step back or on |
+| [ and ] | to the last or next event of salience 50 or more |
+| Space | play and pause |
+| Home and End | to the first or last step |
+
+Drag on the timeline to go through the steps. Scroll on it to zoom, and drag with shift to look further. Click an event to see what caused
+it and what came of it.
+
+- **Lens**: the raw world shows everything, also the reasons and models of all actors. The
+  lens of an actor shows what that actor could see at the chosen step, by the role it had
+  then. Highlight Fog-of-War adds what was hidden from it. The timeline itself, with its
+  phases and salience, always shows the raw run.
+- **`--compare`** puts a fork beside its run, lined up by time and kind of step. Where only
+  one of them has a step the other side stays empty.
+- **`--follow`** keeps up with a run that goes on in another process, without holding it up.
+- **`--dm-http` and `--dm-token`** are the `--http` address of a live run and the token of an
+  actor of role `dm` in it. The page can then force a step on, which names the seats that have
+  not acted, advance, and send any action as that dm. The token stays in the `age` process:
+  the browser never gets it.
+- **`--cache-budget`** (512M) bounds the memory for rebuilt worlds, shared by a run and its fork.
+
+Studio has no login. Whoever can open the page sees all secrets of the run and can act as
+the dm if that is set up, so leave `--addr` on this machine unless you trust the network.
+
+### Viewports
+
+Any cartridge gets tables of its entities and relations and a map: by `x` and `y` or `row`
+and `col` if entities have them, else as a graph. `--viewports-dir <dir>` adds more for the
+cartridge named in `<dir>/<cartridge>/`. These files are no part of a cartridge, so changing
+them changes no hash. Both are optional, and both are ES modules.
+
+`hints.js` tells the default views what to draw:
+
+```js
+export function computeUiHints(frame) {
+  return {
+    layout: "circle_table",     // or auto, grid, coords_2d, cards
+    theme: "night",             // or day
+    banner: { text: "Night falls", status: "warning" },
+    entities: { "body:p1": { label: "Ann", badge: "mayor", color: "#d28e05", status: "asleep", seat: 0 } },
+    edges: [{ from: "body:p1", to: "body:p2", style: "dashed", label: "votes" }],
+  };
+}
+```
+
+`viewport.js` draws everything itself, as `viewports/mafia/viewport.js` does:
+
+```js
+export function mountViewport(containerEl, hostBridge) {
+  return {
+    render(frame) { containerEl.textContent = `step ${frame.step}`; },
+    destroy() {},
+  };
+}
+```
+
+`hostBridge.selectEntity(id)` and `hostBridge.selectEvent(eventId)` select something in the
+page around. A frame has `step`, `time`, `stepKind`, `lastStep`, `activeLens` ("raw" or
+"actor:p1"), `role`, `worldOrSnapshot` (`entities`, `relations`, `actors`, `kinds`, `total`
+and `truncated`: it holds 500 entities at most), `lensDiff` (what the fog hides, or null),
+`stepEvents`, `actions`, `channels` and `compareFrame`, the same of the other run, or null.
+
+They run in an iframe with `sandbox="allow-scripts"` and an origin of its own. They cannot
+read the page or its cookies, call the API, or load anything but files of their own
+directory. They still see all that the frame has, so use only files that you trust.
 
 ## Writing a cartridge
 
