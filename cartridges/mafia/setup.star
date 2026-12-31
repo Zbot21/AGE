@@ -31,6 +31,7 @@ CHOICES = {
 # up, the events that players can see begin.
 SLOTS_FROM_END = 12
 MOST_BEFORE_SLOTS = 8
+MOST_IDS = 10000
 
 def settings():
     """The config with its defaults filled in. Anything it does not know is a mistake."""
@@ -47,12 +48,16 @@ def settings():
         fail("mafia: fixed_night_chat_steps and max_rounds must be at least 1")
     if budget < steps + MOST_BEFORE_SLOTS + SLOTS_FROM_END:
         fail("mafia: fixed_night_event_id_budget must be at least %d" % (steps + MOST_BEFORE_SLOTS + SLOTS_FROM_END))
+    if budget > MOST_IDS:
+        fail("mafia: fixed_night_event_id_budget must be at most %d" % MOST_IDS)
     return out
 
 def cast_roles(rules, seats):
     """The secret role of every actor."""
     fixed = rules["fixed_roles"]
     if fixed:
+        if [r for r in fixed.values() if r not in FACTIONS]:
+            fail("mafia: fixed_roles may only name the roles %s" % ", ".join(sorted(FACTIONS)))
         given = ["mafia" if r == "framer" else r for r in fixed.values()]
         if sorted(fixed) != sorted(seats) or sorted(given) != sorted(CAST):
             fail("mafia: fixed_roles must give %s to the actors %s" % (", ".join(CAST), ", ".join(seats)))
@@ -74,8 +79,8 @@ def init(ctx, world):
         fail("mafia needs exactly %d actors with the role player" % SEATS)
     if strays:
         fail("mafia: %s must be a player, dm, observer or spectator" % ", ".join(strays))
-    if [a for a in seats if "." in a or a == "abstain"]:
-        fail("mafia: the id of a player must not be abstain or contain a dot")
+    if [a for a in seats if "." in a or a.startswith("evt_") or a == "abstain"]:
+        fail("mafia: the id of a player must not be abstain, start with evt_ or contain a dot")  # see game:day_votes
     roles, steps = cast_roles(rules, seats), rules["fixed_night_chat_steps"]
 
     out = [

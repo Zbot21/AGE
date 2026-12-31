@@ -334,6 +334,39 @@ func TestLenses(t *testing.T) {
 	}
 }
 
+// TestDeadLens: with dead_reveal_roles off, the dead see no more than their own card.
+func TestDeadLens(t *testing.T) {
+	m := start(t, obj{"dead_reveal_roles": abi.Bool(false)})
+	m.out("p2")
+	m.night(orders{"p1": "p3", "p3": "p5", "p4": "p1"})
+	for _, actor := range []string{"p2", "p3"} {
+		for _, e := range m.view(actor).Entities {
+			if e.Kind != "player" {
+				continue
+			}
+			_, role := e.Props["role_secret"]
+			_, patient := e.Props["last_protected_id"]
+			if role != (e.ID == "player:"+actor) || patient {
+				t.Errorf("%s sees %v", actor, keys(e.Props))
+			}
+		}
+	}
+}
+
+// TestNoTurnInAQuietDen: a mafioso who has passed is not told to speak while the
+// steps of the den run out.
+func TestNoTurnInAQuietDen(t *testing.T) {
+	m := start(t, nil)
+	m.vote(nil)
+	m.pass("p1")
+	m.after = func() {
+		if m.phase() == nightTalk && find(m.view("p2"), "phase:current").Props["is_your_turn"].Bool {
+			t.Error("p2 is told to speak")
+		}
+	}
+	m.pass("p2")
+}
+
 // remote lets actors read channels as the network does.
 func (m *match) remote(actors ...string) *host.Host {
 	m.t.Helper()

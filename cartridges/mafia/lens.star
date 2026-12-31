@@ -1,5 +1,5 @@
 load("@age/messages.star", "messages")
-load("board.star", "ABSTAIN", "CONFIG", "INTENTS", "PHASE", "VOTES", "by_seat", "ended", "player")
+load("board.star", "ABSTAIN", "CONFIG", "INTENTS", "PHASE", "VOTES", "by_seat", "ended", "player", "speakers_left")
 
 PUBLIC = ["actor_id", "display_name", "seat", "alive", "eliminated_round", "eliminated_reason", "revealed_role", "town_messages_sent", "votes_received_total"]
 CARD = ["role_secret", "faction"]
@@ -22,13 +22,13 @@ def _phase(world, me):
     p = world.get_entity(PHASE)
     props = {"name": p.get("name"), "round": p.get("round")}
     if me:
-        props["is_your_turn"] = not ended(world) and me.get("actor_id") in _awaited(p)
+        props["is_your_turn"] = not ended(world) and me.get("actor_id") in _awaited(world, p)
     return lens.entity(PHASE, "phase", props)
 
-def _awaited(p):
+def _awaited(world, p):
     active = p.get("active_actor_ids")
     if p.get("mode") == "talking_stick":
-        return [active[p.get("speaker_index") % len(active)]]
+        return [active[p.get("speaker_index")]] if speakers_left(world) else []
     return [a for a in active if a not in p.get("passed_actor_ids")]
 
 def _seen(world, p, me):

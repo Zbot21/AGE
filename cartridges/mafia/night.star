@@ -1,5 +1,5 @@
 load("board.star", "CONFIG", "HIDDEN", "INTENTS", "NIGHT_ACTIONS", "PHASE", "night_actors", "player", "player_id")
-load("flow.star", "eliminate", "event_number", "finish", "obituary", "use_up_ids")
+load("flow.star", "eliminate", "finish", "obituary", "use_up_ids")
 load("setup.star", "SLOTS_FROM_END")
 
 # ---- orders ----

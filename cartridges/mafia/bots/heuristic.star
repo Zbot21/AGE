@@ -2,13 +2,13 @@
 # phrases, which it also understands when others use them:
 #
 #   "I suspect <actor>"                       an accusation
-#   "I investigated <actor> last night: mafia" a detective's claim
+#   "I investigated <actor>: mafia"           a detective's claim
 #   "Let us take out <actor>"                 a plan in the den
 
-load("../board.star", "ABSTAIN", "DAY_TALK", "DEAD_TALK", "DEN", "LOUNGE", "NIGHT_TALK", "PHASE", "TOWN")
+load("../board.star", "ABSTAIN", "DAY_TALK", "DAY_VOTE", "DEAD_TALK", "DEN", "LOUNGE", "NIGHT_TALK", "PHASE", "TOWN")
 
 def claim(actor_id):
-    return "I investigated %s last night: mafia" % actor_id
+    return "I investigated %s: mafia" % actor_id
 
 def read_table(ctx, view):
     """Sorts what the view shows into what the choices below ask for."""
@@ -16,7 +16,10 @@ def read_table(ctx, view):
     alive = [p.get("actor_id") for p in players if p.get("alive")]
     me = view.get_entity("player:" + ctx.actor_id)
     said = _messages(view, TOWN)
-    today = [m for m in said if m["posted_time"] == view.time]
+    now = view.time
+    if view.get_entity(PHASE).get("name") not in (DAY_TALK, DAY_VOTE):  # the day's talk is over, but not forgotten
+        now = max([m["posted_time"] for m in said] + [0])
+    today = [m for m in said if m["posted_time"] == now]
     named = {}  # living actor to whoever claims to have found them out
     for m in said:
         for a in alive:
@@ -37,6 +40,7 @@ def read_table(ctx, view):
         "guilty": [e["target_id"] for e in log if e["result"] == "mafia" and e["target_id"] in alive],
         "cleared": [e["target_id"] for e in log if e["result"] == "town"],
         "alive": alive,
+        "votes": {p.get("actor_id"): p.get("votes_received_total") for p in players},
     }
 
 def _messages(view, channel_id):
@@ -62,7 +66,11 @@ def suspicion(ctx, t):
     accused = most_accused(t, others)
     if accused:
         return accused[0], "accusations today: %d" % t["accused"][accused[0]]
-    return (rng.choice(others) if others else None), "a hunch, nobody has said much yet"
+    if not others:
+        return None, ""
+    top = max([t["votes"][a] for a in others])
+    who = rng.choice([a for a in others if t["votes"][a] == top])
+    return who, "%d votes against them so far" % top if top else "a hunch, nobody has said much yet"
 
 def talk(ctx, view, t):
     mine = [m for m in t["today"] if m["sender"] == ctx.actor_id]
@@ -133,6 +141,6 @@ def heuristic(ctx, view):
         return action("doctor_protect", {"target_id": who}, rationale = "Guards %s tonight." % who)
     choices = can["detective_investigate"]["target_id"]
     unknown = [a for a in choices if a not in t["cleared"] and a not in t["guilty"]] or choices
-    likely = [a for a in most_accused(t, unknown)] or unknown
+    likely = most_accused(t, unknown) or unknown
     who = rng.choice(likely)
     return action("detective_investigate", {"target_id": who}, rationale = "Wants to know which side %s is on." % who)

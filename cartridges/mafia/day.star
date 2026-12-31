@@ -1,4 +1,4 @@
-load("board.star", "ABSTAIN", "CONFIG", "DAY_VOTE", "HIDDEN", "PHASE", "VOTES", "actor_ids", "living", "player", "player_id")
+load("board.star", "ABSTAIN", "DAY_VOTE", "HIDDEN", "PHASE", "VOTES", "actor_ids", "living", "player", "player_id")
 load("flow.star", "eliminate", "finish", "obituary")
 
 def can_vote(ctx, world):
@@ -20,7 +20,7 @@ def tally_votes(ctx, world):
     counts = {}
     for target in ballots.values():
         counts[target] = counts.get(target, 0) + 1
-    abstained = counts.pop(ABSTAIN, 0)
+    abstained = counts.pop(ABSTAIN, 0) + len(voters) - len(ballots)  # a referee may cut the vote short
     top = max(list(counts.values()) + [0])
     leaders = [t for t, n in counts.items() if n == top]
 

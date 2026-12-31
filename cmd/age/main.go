@@ -203,17 +203,15 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		return err
 	}
 	var config map[string]abi.Value
-	if given(fs, "config") {
-		text, err := os.ReadFile(*configPath)
-		if err != nil {
-			return err
+	if given(fs, "config") || given(fs, "config-json") {
+		text := []byte(*configJSON)
+		if given(fs, "config") {
+			if text, err = os.ReadFile(*configPath); err != nil {
+				return err
+			}
 		}
 		if config, err = parseConfig(text); err != nil {
-			return usagef("--config %s: %v", *configPath, err)
-		}
-	} else if given(fs, "config-json") {
-		if config, err = parseConfig([]byte(*configJSON)); err != nil {
-			return usagef("--config-json: %v", err)
+			return usagef("the config of the cartridge: %v", err)
 		}
 	}
 	cart, err := starlark.LoadDir(dir, config)

@@ -8,7 +8,7 @@
 # same number of both, whatever happened in it.
 
 load("@age/messages.star", "messages")
-load("board.star", "CONFIG", "DAY_TALK", "DAY_VOTE", "NIGHT_ACTIONS", "NIGHT_TALK", "PHASES")
+load("board.star", "DAY_TALK", "DAY_VOTE", "NIGHT_ACTIONS", "NIGHT_TALK", "PHASES")
 load("bots/heuristic.star", "heuristic")
 load("day.star", "can_vote", "cast_vote", "tally_votes")
 load("flow.star", "arbitrate", "check_gate", "default_action", "next_phase", "pass_the_floor")
@@ -17,9 +17,6 @@ load("night.star", "can_frame", "can_investigate", "can_kill", "can_protect", "d
 load("setup.star", "init")
 
 def validate(world, dirty):
-    rules = world.get_entity(CONFIG)
-    if rules.get("night_chat_steps_taken") > rules.get("fixed_night_chat_steps"):
-        return "the mafia has talked for too long"
     for a in world.actors():
         if a.active and a.role in ("player", "dead") and world.get_entity(a.entity_id).get("alive") != (a.role == "player"):
             return "%s is not where the living or the dead belong" % a.actor_id

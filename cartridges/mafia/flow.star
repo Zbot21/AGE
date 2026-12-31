@@ -99,7 +99,7 @@ def next_phase(ctx, world):
         use_up_ids(ctx, rules.get("night_start_event_id") + steps + 1)
         return begin(ctx, world, NIGHT_ACTIONS, round)
     if name == DEAD_TALK:
-        # After the night's ids came the change of phase, and then one for each of the dead.
+        # After the night's ids came the change of phase, then at most one for each of the dead, and one to spare.
         base = rules.get("night_start_event_id") + rules.get("fixed_night_event_id_budget") + 1
         use_up_ids(ctx, base + len(phase.get("active_actor_ids")) + 1)
         return begin(ctx, world, DAY_TALK, round + 1)

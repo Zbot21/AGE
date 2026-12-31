@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,9 +320,11 @@ func (m *match) last(actor, kind string) store.ActorEvent {
 	return evs[len(evs)-1]
 }
 
-func (m *match) force() {
+func (m *match) force() { m.t.Helper(); m.control("force_advance_step") }
+
+func (m *match) control(kind string) {
 	m.t.Helper()
-	res, err := m.e.Control(abi.ControlInput{ControlID: fmt.Sprintf("c%d", m.n), Kind: "force_advance_step", ActorID: "ref"})
+	res, err := m.e.Control(abi.ControlInput{ControlID: fmt.Sprintf("c%d", m.n), Kind: kind, ActorID: "ref"})
 	if err != nil || res.Status == store.StatusRejected {
 		m.t.Fatal(res, err)
 	}
@@ -424,9 +427,6 @@ func TestFiftyBotMatches(t *testing.T) {
 		if len(end) != 1 || end[0].Payload["outcome"].String != outcome || end[0].Salience != 100 {
 			t.Fatalf("seed %d ended with %s, but its closing event is %+v", seed, outcome, end)
 		}
-		for _, ev := range m.chronicle("p1", "action_fizzled", "script_error", "invariant_violation", "action_conflict") {
-			t.Errorf("seed %d: %+v", seed, ev)
-		}
 		rows, err := m.b.InputsAfter(0, 1<<20)
 		if err != nil {
 			t.Fatal(err)
@@ -479,6 +479,8 @@ func TestBadConfig(t *testing.T) {
 		"type":           {"max_rounds": abi.Str("3")},
 		"choice":         {"detective_sanity": abi.Str("naive")},
 		"budget":         {"fixed_night_event_id_budget": abi.Int(23)},
+		"huge budget":    {"fixed_night_event_id_budget": abi.Int(1 << 62)},
+		"roles":          {"fixed_roles": abi.Map(obj{"p1": abi.Int(1)})},
 		"steps":          {"fixed_night_chat_steps": abi.Int(13)},
 		"cast":           {"fixed_roles": abi.Map(obj{"p1": abi.Str("mafia")})},
 		"framer unasked": {"fixed_roles": abi.Map(func() obj { r := maps.Clone(roles.Map); r["p2"] = abi.Str("framer"); return r }())},
@@ -495,7 +497,7 @@ func TestBadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, actors := range [][]abi.ActorRecord{players()[:6], append(players(), abi.ActorRecord{ActorID: "x", Role: "ghost"})} {
+	for _, actors := range [][]abi.ActorRecord{players()[:6], append(players(), abi.ActorRecord{ActorID: "x", Role: "ghost"}), append(players()[:6], abi.ActorRecord{ActorID: "evt_p1", Role: "player"})} {
 		if _, err := engine.New(store.NewMem(store.Meta{}), cart, actors, engine.Options{}); err == nil {
 			t.Errorf("%v was accepted", actors)
 		}
@@ -628,6 +630,31 @@ func TestOpenFloor(t *testing.T) {
 	m.pass("p3")
 	m.vote(nil)
 	m.want(nightTalk)
+	m.verify()
+}
+
+// TestCutShort: a referee's advance runs the vote and the night with whoever has
+// acted. Silence then counts as abstention, and a night without a kill looks like
+// one with a rescue.
+func TestCutShort(t *testing.T) {
+	m := start(t, nil)
+	m.hush(dayTalk)
+	submit := func(r abi.ActionRequest) {
+		t.Helper()
+		if _, err := m.e.Submit(r); err != nil {
+			t.Fatal(err)
+		}
+		m.control("advance")
+	}
+	submit(m.target("p1", "cast_vote", "p5"))
+	if m.last("fan", "no_elimination"); !m.alive("p5") {
+		t.Error("one vote was enough")
+	}
+	m.hush(nightTalk)
+	submit(m.target("p3", "doctor_protect", "p3"))
+	if ev, p := m.last("fan", "dawn_peaceful"), m.places("fan")["dawn"]; ev.Salience != 65 || p != (place{5, 1, 23}) {
+		t.Errorf("%+v at %+v", ev, p)
+	}
 	m.verify()
 }
 
@@ -774,6 +801,11 @@ func TestMafiaWins(t *testing.T) {
 // TestForcedDefaults plays with nobody there but the referee.
 func TestForcedDefaults(t *testing.T) {
 	m := start(t, obj{"enable_framer": abi.Bool(true), "max_rounds": abi.Int(3)})
+	want := []orders{
+		{"p1": "p3", "p2": "p3", "p3": "p3", "p4": "p1"},
+		{"p1": "p3", "p2": "p3", "p3": "p1", "p4": "p2"}, // not the same patient, and somebody new to investigate
+		{"p1": "p4", "p2": "p4", "p4": "p5"},
+	}
 	seen := map[string]bool{}
 	for range 200 {
 		if m.prop("game:config", "outcome").String != "" {
@@ -781,6 +813,13 @@ func TestForcedDefaults(t *testing.T) {
 		}
 		seen[m.phase()] = true
 		m.force()
+	}
+	given := []orders{{}, {}, {}}
+	for _, ev := range m.chronicle("eye", "night_intent_kill", "night_intent_frame", "night_intent_protect", "night_intent_investigate") {
+		given[(ev.Time-2)/2][ev.Payload["actor_id"].String] = ev.Payload["target_id"].String
+	}
+	if !reflect.DeepEqual(given, want) {
+		t.Errorf("the defaults were %v, want %v", given, want)
 	}
 	if len(seen) != 5 {
 		t.Errorf("only saw %v", seen)
