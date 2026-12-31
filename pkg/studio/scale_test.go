@@ -37,6 +37,10 @@ func TestScale(t *testing.T) {
 		{"chatty: 1.2M events", 100, 0, 120, 50 * time.Millisecond},
 	} {
 		t.Run(world.name, func(t *testing.T) {
+			if raceDetector { // it is there to find races, not to measure
+				world.nodes, world.events = max(100, world.nodes/50), max(1, world.events/20)
+				t.Logf("with the race detector: only %d entities, %d events a step", world.nodes, world.events)
+			}
 			clock := time.Now()
 			run := playtest.Record(t, 1, playtest.Cartridge(t, "pkg/studio/testdata/mesh", obj{
 				"nodes": abi.Int(world.nodes), "links": abi.Int(world.links), "events": abi.Int(world.events),
