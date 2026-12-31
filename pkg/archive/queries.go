@@ -315,7 +315,7 @@ func (r *Reader) TriggeredBy(ev *EventRecord) ([]ActionRef, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if known, ok := r.triggers[ev.Event.EventID]; ok {
-		return known, nil
+		return slices.Clone(known), nil
 	}
 	found, seen := map[ActionRef]bool{}, map[string]bool{ev.Event.EventID: true}
 	front := []EventRecord{*ev}
@@ -356,7 +356,7 @@ func (r *Reader) TriggeredBy(ev *EventRecord) ([]ActionRef, error) {
 		clear(r.triggers)
 	}
 	r.triggers[ev.Event.EventID] = out
-	return out, nil
+	return slices.Clone(out), nil
 }
 
 // sourcesOf returns the actions that emitted events in a step, by event.

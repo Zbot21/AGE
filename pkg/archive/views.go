@@ -106,6 +106,9 @@ func (r *Reader) reconstruct(a *store.InputRow) (ViewStatus, error) {
 	if a.BasisStep > last.Step {
 		return ViewNotReproduced, nil
 	}
+	if err := r.follow(); err != nil {
+		return "", err
+	}
 	iv, err := r.interval(a.BasisStep)
 	if errors.Is(err, ErrVersion) {
 		return ViewUnverifiable, nil
@@ -173,7 +176,7 @@ func (r *Reader) interval(step uint64) (*interval, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.log.update(r.db); err != nil {
+	if err := r.follow(); err != nil {
 		return nil, err
 	}
 	iv := &interval{r: r, st: st, version: r.versionAt(step), connected: r.log.connectedAt(step), moments: map[int]*moment{}}

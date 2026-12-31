@@ -69,7 +69,11 @@ func (s *sheet) begin(m *archive.RunMeta, o archive.RunOutcome) error {
 		s.printf("- Cartridge from step %d: %s, `%s`, engine %s, starlark %s\n", v.FromStep, text(strings.TrimSpace(v.Name+" "+v.Version)), v.CartridgeHash, text(v.EngineVersion), text(v.StarlarkVersion))
 	}
 	s.printf("- Length: %d steps, time %d\n", m.Last.Step-m.First.Step+1, m.Last.Time)
-	s.printf("- Shown: steps %d to %d, beats of salience %d and up\n", s.opts.FromStep, min(s.opts.ToStep, m.Last.Step), s.opts.MinSalience)
+	if s.opts.FromStep > m.Last.Step {
+		s.printf("- Shown: no steps, as step %d is after the last one, %d\n", s.opts.FromStep, m.Last.Step)
+	} else {
+		s.printf("- Shown: steps %d to %d, beats of salience %d and up\n", s.opts.FromStep, s.opts.through(m.Last.Step), s.opts.MinSalience)
+	}
 	s.printf("- Outcome: %s\n\n", ending(o))
 	s.roster(m.Actors)
 	return nil
@@ -253,15 +257,7 @@ func (s *sheet) beat(ev *archive.EventRecord, rec beatRecord) error {
 		if err != nil {
 			return err
 		}
-		causes := g.Nodes[:len(g.Nodes)-1] // the last one, at depth 0, is the beat
-		s.printf("- caused by\n")
-		for i := range min(len(causes), causesShown) {
-			n := &causes[len(causes)-1-i] // the nearest first
-			s.printf("  %s- %s\n", strings.Repeat("  ", -n.Depth-1), brief(&n.EventRecord, n.Missing))
-		}
-		if more := len(causes) - causesShown; more > 0 || g.Truncated {
-			s.printf("  - and %d more\n", max(more, 1))
-		}
+		s.causes(&g)
 	}
 	effects, more, err := s.r.Effects(e.EventID, effectsShown)
 	if err != nil {
@@ -278,6 +274,40 @@ func (s *sheet) beat(ev *archive.EventRecord, rec beatRecord) error {
 	}
 	s.printf("\n")
 	return nil
+}
+
+// causes writes the nearest causes of an event, each below the one that it led to.
+// One that led to several is written once, by the shortest way.
+func (s *sheet) causes(g *archive.CausalGraph) {
+	depth := map[string]int{}
+	for i := range g.Nodes {
+		depth[g.Nodes[i].Event.EventID] = g.Nodes[i].Depth
+	}
+	ledTo := map[string]string{}
+	for _, e := range g.Edges {
+		if _, ok := ledTo[e.Cause]; !ok && depth[e.Effect] == depth[e.Cause]+1 {
+			ledTo[e.Cause] = e.Effect
+		}
+	}
+	causes := g.Nodes[:len(g.Nodes)-1] // the last one, at depth 0, is the event
+	below := map[string][]*archive.CausalNode{}
+	for i := range min(len(causes), causesShown) {
+		n := &causes[len(causes)-1-i] // the nearest first, so what it led to is there
+		effect := ledTo[n.Event.EventID]
+		below[effect] = append(below[effect], n)
+	}
+	s.printf("- caused by\n")
+	var write func(effect, indent string)
+	write = func(effect, indent string) {
+		for _, n := range below[effect] {
+			s.printf("%s- %s\n", indent, brief(&n.EventRecord, n.Missing))
+			write(n.Event.EventID, indent+"  ")
+		}
+	}
+	write(g.Root, "  ")
+	if more := len(causes) - causesShown; more > 0 || g.Truncated {
+		s.printf("  - and %d more\n", max(more, 1))
+	}
 }
 
 func brief(ev *archive.EventRecord, missing bool) string {

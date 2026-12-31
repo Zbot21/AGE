@@ -165,6 +165,37 @@ func TestStateAtAcrossUpgrade(t *testing.T) {
 	allReconstructed(t, r)
 }
 
+// A reader keeps up with a run that goes on, new rules included, without a Refresh.
+func TestLiveRun(t *testing.T) {
+	run := playtest.Record(t, 3, playtest.Duel(t), playtest.Trainers, engine.Options{AuditMode: store.AuditOff})
+	r := open(t, run.Path, Options{})
+	latest := func() {
+		t.Helper()
+		if _, _, err := r.StateAt(run.E.Last().Step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest()
+	run.Look("p1")
+	run.Do("p1", "a", "use_move", move("splash_jet"))
+	checkViews(t, r, true, map[ViewStatus]int{ViewReconstructed: 1})
+	run.Look("p2")
+	run.Do("p2", "b", "use_move", move("vine_lash"))
+	checkViews(t, r, true, map[ViewStatus]int{ViewReconstructed: 2}) // p2's view came after p1's action
+	run.Bots("greedy", 4)
+	run.Close()
+	other := playtest.Cartridge(t, "cartridges/monbattle", obj{"teams": abi.Map(obj{}), "weather": abi.Str("storm")})
+	run = playtest.Continue(t, run.Path, &other, engine.Options{AuditMode: store.AuditOff})
+	last := run.Bots("greedy", 9)
+	if st, _, err := r.StateAt(last - 1); err != nil || hashOf(st) != st.Row.StateHash {
+		t.Fatal(err)
+	}
+	allReconstructed(t, r)
+	if m, err := r.Meta(); err != nil || len(m.Versions) != 2 || m.Last.Step != last {
+		t.Errorf("got %+v, %v", m, err)
+	}
+}
+
 // checkViews counts how the views of all actions were verified.
 func checkViews(t *testing.T, r *Reader, reconstruct bool, want map[ViewStatus]int) {
 	t.Helper()
@@ -380,6 +411,9 @@ func TestRolesAndMeta(t *testing.T) {
 				}
 			}
 		}
+		if _, err := r.ActorRoleAt(last+1, "asher"); err == nil {
+			t.Error("there is a role after the last step")
+		}
 		out, err := r.Outcome()
 		if err != nil || out != (RunOutcome{Source: "gate", Status: abi.GateEnded, Reason: "the successors know what happened here"}) {
 			t.Errorf("got %+v, %v", out, err)
@@ -477,7 +511,8 @@ func TestEventsAndCauses(t *testing.T) {
 		return got
 	}
 	// The verb itself, what a resolver made of two verbs, and what the world did.
-	if got := triggers("dug"); len(got) != 1 {
+	triggers("dug")[0].ActorID = "nobody" // the caller may do as it likes with the answer
+	if got := triggers("dug"); len(got) != 1 || got[0].ActorID == "nobody" {
 		t.Errorf("dug goes back to %v", got)
 	}
 	if got := triggers("rationed"); len(got) != 2 || got[0].ActorID != "asher" || got[1].ActorID != "brin" || got[0].RequestID != got[1].RequestID {

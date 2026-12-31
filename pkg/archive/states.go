@@ -151,6 +151,10 @@ func (r *Reader) stateAt(step uint64) (*store.State, abi.GateDecision, error) {
 	return iv.st, m.gate, nil
 }
 
+func notYet(step, last uint64) error {
+	return fmt.Errorf("archive: step %d has not happened: the run is at step %d", step, last)
+}
+
 // state rebuilds the state as of a step from whatever is nearest.
 func (r *Reader) state(step uint64) (*store.State, error) {
 	near := r.states.nearest(step)
@@ -162,7 +166,7 @@ func (r *Reader) state(step uint64) (*store.State, error) {
 		return nil, err
 	}
 	if step > last.Step {
-		return nil, fmt.Errorf("archive: step %d has not happened: the run is at step %d", step, last.Step)
+		return nil, notYet(step, last.Step)
 	}
 	checkpoints, err := r.b.CheckpointSteps()
 	if err != nil {
@@ -252,7 +256,7 @@ func (r *Reader) walk(st *store.State, size *sizing, next, to uint64) (*store.St
 			audit = audit[n:]
 			if errors.Is(err, store.ErrNoDeltas) {
 				if !replayed {
-					if err := r.log.update(r.db); err != nil {
+					if err := r.follow(); err != nil {
 						return nil, err
 					}
 					replayed = true

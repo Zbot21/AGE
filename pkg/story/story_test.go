@@ -1,6 +1,7 @@
 package story
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -154,6 +155,39 @@ func TestMonbattle(t *testing.T) {
 	}
 	md := markdown(t, run.Path, all)
 	has(t, md, "# monbattle", "- World seed: 7", "| p1 | player | bot:greedy", "**fainted**", "- caused by\n  - damaged", "- triggered by p", "- led to\n", "view `verified_reconstructed`", "  > ")
+}
+
+func TestBeyondTheEnd(t *testing.T) {
+	run := playtest.Record(t, 7, playtest.Duel(t), playtest.Trainers, engine.Options{})
+	last := run.Bots("greedy", 3)
+	run.Close()
+	opts := Options{FromStep: 500, ToStep: 600}
+	rs, _ := export1(t, run.Path, opts)
+	if rs[0]["from_step"] != 500.0 || rs[0]["to_step"] != 500.0 || len(ofType(rs, "action"))+len(ofType(rs, "beat")) != 0 {
+		t.Errorf("got %v", rs)
+	}
+	has(t, markdown(t, run.Path, opts), fmt.Sprintf("- Shown: no steps, as step 500 is after the last one, %d\n", last))
+}
+
+// Causes stand below what they led to, not below whatever comes before them.
+func TestCausesAsATree(t *testing.T) {
+	node := func(id string, depth int) archive.CausalNode {
+		return archive.CausalNode{EventRecord: archive.EventRecord{EventRow: store.EventRow{Event: abi.Event{EventID: id, Type: id}}}, Depth: depth}
+	}
+	var b bytes.Buffer
+	s := &sheet{out: bufio.NewWriter(&b)}
+	s.causes(&archive.CausalGraph{Root: "root", Nodes: []archive.CausalNode{node("c", -2), node("d", -2), node("a", -1), node("b", -1), node("root", 0)},
+		Edges: []archive.CausalEdge{{Cause: "a", Effect: "root"}, {Cause: "b", Effect: "a"}, {Cause: "b", Effect: "root"}, {Cause: "c", Effect: "b"}, {Cause: "d", Effect: "a"}, {Cause: "d", Effect: "b"}}})
+	s.out.Flush()
+	var got []string
+	for line := range strings.Lines(b.String()) {
+		if line, _, ok := strings.Cut(line, " `"); ok {
+			got = append(got, line)
+		}
+	}
+	if want := []string{"  - b", "    - c", "  - a", "    - d"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
 }
 
 func TestScarredWorldWithoutDeltas(t *testing.T) {

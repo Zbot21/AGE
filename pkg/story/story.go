@@ -149,11 +149,16 @@ func optional(s string) *string {
 	return &s
 }
 
+// through is the last step that is exported of a run that is at step last. It is
+// FromStep if the run has not come that far, when there is nothing to export but
+// inputs that wait for the next step.
+func (o *Options) through(last uint64) uint64 { return max(o.FromStep, min(o.ToStep, last)) }
+
 func newMeta(m *archive.RunMeta, o archive.RunOutcome, opts *Options) metaRecord {
 	last := m.Versions[len(m.Versions)-1]
 	out := metaRecord{RecordType: "meta", SchemaVersion: schemaVersion, RunID: m.RunID, ParentRunID: optional(m.ParentRunID), ForkStep: m.ForkStep,
 		ForkNote: optional(m.ForkNote), WorldSeed: m.WorldSeed, EngineVersion: last.EngineVersion, StarlarkVersion: last.StarlarkVersion, CartridgeHash: last.CartridgeHash,
-		FromStep: opts.FromStep, ToStep: min(opts.ToStep, m.Last.Step), TotalSteps: m.Last.Step - m.First.Step + 1, TotalTime: m.Last.Time, Outcome: newOutcome(o)}
+		FromStep: opts.FromStep, ToStep: opts.through(m.Last.Step), TotalSteps: m.Last.Step - m.First.Step + 1, TotalTime: m.Last.Time, Outcome: newOutcome(o)}
 	for _, v := range m.Versions {
 		out.Cartridges = append(out.Cartridges, versionRecord{v.FromStep, v.Name, v.Version, v.CartridgeHash, v.EngineVersion, v.StarlarkVersion})
 	}

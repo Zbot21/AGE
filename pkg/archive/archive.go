@@ -66,7 +66,7 @@ func Open(dbPath string, opts Options) (*Reader, error) {
 		states: stateCache{budget: opts.CacheBudgetBytes}, sources: map[uint64]map[string]ActionRef{}, triggers: map[string][]ActionRef{}}
 	r.states.dropped = r.forget
 	if r.meta, err = b.Meta(); err == nil {
-		r.versions, err = b.Versions()
+		err = r.loadVersions()
 	}
 	if err == nil {
 		_, err = b.LastStep()
@@ -94,16 +94,40 @@ func (r *Reader) Close() error {
 func (r *Reader) Refresh() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.follow(); err != nil {
+		return err
+	}
+	return r.openIndex()
+}
+
+// follow takes in new inputs and cartridges. It has to be called after the last step
+// was read, so that it knows all that led up to that.
+func (r *Reader) follow() error {
+	through := r.log.through
+	if err := r.log.update(r.db); err != nil {
+		return err
+	}
+	if r.log.through != through {
+		r.between = nil // the newest one may have got more inputs
+	}
+	n := 0
+	if err := r.db.QueryRow(`SELECT count(*) FROM cartridge_versions`).Scan(&n); err != nil || n == len(r.versions) {
+		return err
+	}
+	r.between = nil
+	return r.loadVersions()
+}
+
+func (r *Reader) loadVersions() error {
 	versions, err := r.b.Versions()
+	if err == nil && len(versions) == 0 {
+		err = errors.New("archive: the save file has no cartridge")
+	}
 	if err != nil {
 		return err
 	}
 	r.versions = versions
-	r.between = nil // the newest one may have got more inputs
-	if err := r.log.update(r.db); err != nil {
-		return err
-	}
-	return r.openIndex()
+	return nil
 }
 
 // LastStep is the latest committed step.
@@ -236,6 +260,13 @@ func (r *Reader) Meta() (RunMeta, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	m := RunMeta{Meta: r.meta}
+	var err error
+	if m.Last, err = r.b.LastStep(); err != nil {
+		return m, err
+	}
+	if err := r.follow(); err != nil {
+		return m, err
+	}
 	for _, v := range r.versions {
 		out := Version{FromStep: v.FromStep, CartridgeHash: v.CartridgeHash, EngineVersion: v.EngineVersion, StarlarkVersion: v.StarlarkVersion}
 		if c, err := r.cartridge(v); err == nil {
@@ -248,9 +279,6 @@ func (r *Reader) Meta() (RunMeta, error) {
 		return m, errors.Join(errors.New("archive: the save file has no step 0"), err)
 	}
 	m.First = first[0]
-	if m.Last, err = r.b.LastStep(); err != nil {
-		return m, err
-	}
 	if m.Actors, err = r.actors(); err != nil {
 		return m, err
 	}
@@ -258,9 +286,6 @@ func (r *Reader) Meta() (RunMeta, error) {
 }
 
 func (r *Reader) actors() ([]Actor, error) {
-	if err := r.log.update(r.db); err != nil {
-		return nil, err
-	}
 	if err := r.openIndex(); err != nil {
 		return nil, err
 	}
@@ -434,6 +459,13 @@ func plain(v abi.Value) string {
 func (r *Reader) ActorRoleAt(step uint64, actorID string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	last, err := r.b.LastStep()
+	if err != nil {
+		return "", err
+	}
+	if step > last.Step {
+		return "", notYet(step, last.Step)
+	}
 	if err := r.openIndex(); err != nil {
 		return "", err
 	}

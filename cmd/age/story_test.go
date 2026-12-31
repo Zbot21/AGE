@@ -225,3 +225,44 @@ func TestStoryDiff(t *testing.T) {
 	age(t, 0, "", append(runArgs("--seed", "43", "--db", other), bots...)...)
 	age(t, 1, "", "story", "diff", a, other)
 }
+
+// Mafia closes with game_end, changes roles as players die, and has hooks and votes
+// between what people do and what comes of it.
+func TestStoryOfMafia(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "m.db")
+	args := []string{"run", "../../cartridges/mafia", "--seed", "7", "--db", db}
+	var players []string
+	for i := range 7 {
+		p := fmt.Sprint("p", i+1)
+		players = append(players, p)
+		args = append(args, "--actor", p+":player=bot:heuristic")
+	}
+	age(t, 0, "", args...)
+	wantViews(t, viewsOf(t, db, "--reconstruct-views", "--strict-verify"), "verified_reconstructed", players...)
+
+	deaths, traced := 0, 0
+	for line := range strings.Lines(age(t, 0, "", "story", "export", db, "--format=jsonl", "--min-salience=0", "--include-channels")) {
+		var rec struct {
+			Type    string `json:"record_type"`
+			Outcome struct{ Source, Outcome, Reason string }
+			Changes []struct{ Role string } `json:"role_transitions"`
+			Beat    string                  `json:"type"`
+			By      []any                   `json:"triggered_by"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("%v: %s", err, line)
+		}
+		switch {
+		case rec.Type == "meta" && (rec.Outcome.Source != "game_end" || rec.Outcome.Outcome == "" || rec.Outcome.Reason == ""):
+			t.Errorf("the outcome is %+v", rec.Outcome)
+		case rec.Type == "actor" && len(rec.Changes) > 0:
+			deaths++
+		case rec.Beat == "game_end":
+			traced = len(rec.By)
+		}
+	}
+	if deaths < 2 || traced == 0 {
+		t.Errorf("%d players changed role, and the end goes back to %d actions", deaths, traced)
+	}
+	wantText(t, age(t, 0, "", "story", "export", db), "# mafia", "- caused by\n", "**game\\_end**")
+}
