@@ -359,11 +359,12 @@ func TestUpgradeChecks(t *testing.T) {
 
 // TestReplayManySeeds is a wider, shallower sweep of the same machinery.
 func TestReplayManySeeds(t *testing.T) {
-	for seed := range uint64(25) {
+	for seed := range uint64(40) {
+		style := duelStyles[seed%5]
 		b := store.NewMem(store.Meta{WorldSeed: seed})
 		opts := Options{CheckpointEvery: 7, RequestCache: 1 + int(seed), FlushEvery: int(seed % 5),
 			AuditMode: []store.AuditMode{store.AuditZstd, store.AuditOff, store.AuditFull}[seed%3]}
-		e, err := New(b, duel(t, duelBundle), trio, opts)
+		e, err := New(b, duel(t, duelBundle+style), trio, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +376,7 @@ func TestReplayManySeeds(t *testing.T) {
 			}
 			var up *Cartridge
 			if part == int(seed%4) {
-				c := duel(t, duelBundleV2)
+				c := duel(t, duelBundleV2+style)
 				up = &c
 			}
 			if e, err = Resume(b, loadDuel, up, opts); err != nil {

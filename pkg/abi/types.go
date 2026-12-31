@@ -129,7 +129,7 @@ type AwaitedActor struct {
 type GateDecision struct {
 	Status        GateStatus     `json:"status"`
 	StepKind      string         `json:"step_kind"`                 // e.g. "turn", "replacement", "dm", "scheduled"
-	ExecMode      string         `json:"exec_mode,omitempty"`       // "" or "sequential"; "simultaneous" is reserved for Milestone 5
+	ExecMode      string         `json:"exec_mode,omitempty"`       // "sequential" or "simultaneous"; "" means CartridgeManifest.ExecMode
 	TimeDelta     uint64         `json:"time_delta"`                // Game time added if Status == GateRun (0 for replacement/DM)
 	AwaitedActors []AwaitedActor `json:"awaited_actors"`            // Actors currently permitted/required to submit
 	RunRequestIDs []string       `json:"run_request_ids,omitempty"` // Explicit subset of pending RequestIDs to execute in this step; others stay pending

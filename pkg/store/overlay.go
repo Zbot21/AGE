@@ -63,8 +63,9 @@ type undo struct {
 
 // Savepoint marks a position that Rollback can return to.
 type Savepoint struct {
-	journal int
-	engine  abi.EngineState
+	journal   int
+	engine    abi.EngineState
+	queueSkip string
 }
 
 // NewOverlay returns an empty overlay over base.
@@ -109,7 +110,7 @@ func (o *Overlay) NextEventID() string {
 
 // ---- savepoints and dirty sets ----
 
-func (o *Overlay) Savepoint() Savepoint { return Savepoint{len(o.journal), o.engine} }
+func (o *Overlay) Savepoint() Savepoint { return Savepoint{len(o.journal), o.engine, o.queueSkip} }
 
 // Rollback undoes every change, including counter use, made since sp.
 func (o *Overlay) Rollback(sp Savepoint) {
@@ -128,7 +129,7 @@ func (o *Overlay) Rollback(sp Savepoint) {
 	}
 	clear(o.journal[sp.journal:])
 	o.journal = o.journal[:sp.journal]
-	o.engine = sp.engine
+	o.engine, o.queueSkip = sp.engine, sp.queueSkip
 }
 
 // DirtySince returns the sorted set of IDs touched after sp.
@@ -396,8 +397,7 @@ func (o *Overlay) HasScheduled(id string) bool {
 	return ev != nil
 }
 
-// PopScheduled removes and returns the head of the queue. It must not be
-// called with a savepoint outstanding: the base-queue cursor only moves forward.
+// PopScheduled removes and returns the head of the queue.
 func (o *Overlay) PopScheduled() *abi.ScheduledEvent {
 	ev := o.PeekScheduled()
 	if ev == nil {

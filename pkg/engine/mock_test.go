@@ -27,6 +27,7 @@ type mock struct {
 	validate  func(w abi.WorldReadOnly, d abi.DirtySet) (bool, string, error)
 	project   func(actor, role string, w abi.WorldReadOnly) (abi.StateSnapshot, error)
 	bot       func(name string, in abi.BotInput) (abi.ActionRequest, error)
+	resolve   func(in abi.ConflictInput) (abi.ConflictOutput, error)
 	fallback  func(actor string, w abi.WorldReadOnly) (*abi.ActionRequest, error) // DefaultAction
 }
 
@@ -79,8 +80,8 @@ func (m *mock) ArbitrateIntents(in abi.ArbitrateInput) (abi.ArbitrateOutput, err
 	}
 	return m.arbitrate(in)
 }
-func (m *mock) ResolveConflicts(abi.ConflictInput) (abi.ConflictOutput, error) {
-	return abi.ConflictOutput{}, fmt.Errorf("no simultaneous mode before Milestone 5")
+func (m *mock) ResolveConflicts(in abi.ConflictInput) (abi.ConflictOutput, error) {
+	return m.resolve(in)
 }
 func (m *mock) ValidateInvariants(w abi.WorldReadOnly, d abi.DirtySet) (bool, string, error) {
 	if m.validate == nil {
@@ -167,13 +168,21 @@ func peek(e *Engine) *world { return e.committedWorld() }
 
 const duelBundle, duelBundleV2 = "duel v1", "duel v2"
 
+// duelStyles are suffixes of the two bundles that change how steps execute. All
+// but the first have simultaneous turns; "mixed" has them in even steps only.
+var duelStyles = []string{"", " first_wins", " reject_all", " script", " mixed"}
+
 // loadDuel is the Loader for the replay tests. Version 2 hits harder, adds a
 // new hook, and migrates the world.
 func loadDuel(bundle []byte) (Cartridge, error) {
 	bonus := int64(0)
 	hooks := []string{"poison", "spawn"}
 	migrate := ""
-	switch string(bundle) {
+	name, style := string(bundle)[:min(len(bundle), len(duelBundle))], string(bundle)[min(len(bundle), len(duelBundle)):]
+	if !slices.Contains(duelStyles, style) {
+		return Cartridge{}, fmt.Errorf("unknown bundle %q", bundle)
+	}
+	switch name {
 	case duelBundle:
 	case duelBundleV2:
 		bonus, migrate, hooks = 5, "on_migrate", append(hooks, "frost")
@@ -285,7 +294,57 @@ func loadDuel(bundle []byte) (Cartridge, error) {
 			return s, nil
 		},
 	}
+	if style != "" {
+		styleDuel(m, style[1:])
+	}
 	return Cartridge{Runtime: m, Bundle: bundle}, nil
+}
+
+// styleDuel makes the duel simultaneous, and gives the players things to fight
+// over: hits and poison contend for a prop, summons for a lock.
+func styleDuel(m *mock, style string) {
+	switch style {
+	case "script":
+		m.manifest.ConflictPolicy = "script:judge"
+	case "reject_all":
+		m.manifest.ConflictPolicy = "builtin:reject_all"
+	}
+	m.manifest.ExecMode = abi.ExecSimultaneous
+	if style == "mixed" {
+		m.manifest.ExecMode = ""
+		gate := m.gate
+		m.gate = func(w abi.WorldReadOnly, p []abi.ActionRequest, c []abi.ControlInput) (abi.GateDecision, error) {
+			d, err := gate(w, p, c)
+			if d.ExecMode = abi.ExecSequential; w.Step()%2 == 0 {
+				d.ExecMode = abi.ExecSimultaneous
+			}
+			return d, err
+		}
+	}
+	verb := m.verb
+	m.verb = func(name string, in abi.ExecInput) (abi.ExecOutput, error) {
+		o, err := verb(name, in)
+		switch name {
+		case "hit", "poison":
+			o.Mutations = append(o.Mutations, set("m1", "last.actor", abi.Str(in.ActorID)))
+		case "summon":
+			o.Mutations[0].LockKey = "circle"
+		}
+		return o, err
+	}
+	m.resolve = func(in abi.ConflictInput) (abi.ConflictOutput, error) {
+		// The dice decide, and the world remembers it.
+		winner := int(in.Seed % uint64(len(in.Batches)))
+		ev := in.World.(abi.IDAllocator).NextEventID()
+		o := abi.ConflictOutput{AcceptedBatchIDs: []string{in.Batches[winner].BatchID}, Mutations: []abi.Mutation{add("m2", "clashes", int64(len(in.Conflicts)))},
+			Events: []abi.Event{{EventID: ev, Type: "clash", Visibility: []string{"public"}}}}
+		for i, b := range in.Batches {
+			if i != winner {
+				o.DroppedBatchIDs = append(o.DroppedBatchIDs, b.BatchID)
+			}
+		}
+		return o, nil
+	}
 }
 
 func duel(t testing.TB, bundle string) Cartridge {

@@ -93,8 +93,8 @@ type Runtime interface {
 	ProjectView(actorID, role string, world WorldReadOnly) (StateSnapshot, error)
 }
 
-// IDAllocator is implemented by the World passed to CallVerb and CallHook (and
-// by no other World). It backs ctx.alloc_id and ctx.next_event_id with the
+// IDAllocator is implemented by the World passed to CallVerb, CallHook and
+// ResolveConflicts (and by no other World). It backs ctx.alloc_id and ctx.next_event_id with the
 // hashed M:engine counters; IDs taken by a rolled-back batch are released.
 type IDAllocator interface {
 	AllocID(prefix string) string
@@ -118,4 +118,6 @@ type CartridgeManifest struct {
 	MigrateHook    string     `json:"migrate_hook,omitempty"` // on_migrate, run when a run is upgraded to this cartridge
 	Bots           []string   `json:"bots,omitempty"`         // names CallBot accepts
 	ReplacePending bool       `json:"replace_pending,omitempty"`
+	ExecMode       string     `json:"exec_mode,omitempty"`       // of steps whose GateDecision names none; empty means "sequential"
+	ConflictPolicy string     `json:"conflict_policy,omitempty"` // of simultaneous steps: "builtin:first_wins" (also if empty), "builtin:reject_all" or "script:<fn_name>"
 }

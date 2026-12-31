@@ -115,12 +115,13 @@ func (r *run) world() *world {
 func (r *run) seed(phase, key string) uint64 { return subSeed(r.e.seed, r.step, phase, key) }
 
 func (e *Engine) runStep(gate abi.GateDecision) error {
-	switch gate.ExecMode {
-	case "", abi.ExecSequential:
-	case abi.ExecSimultaneous:
-		return e.halt("simultaneous steps need Milestone 5", ErrUnsupportedExecMode)
+	mode := gate.ExecMode
+	switch mode {
+	case "":
+		mode = e.manifest.ExecMode
+	case abi.ExecSequential, abi.ExecSimultaneous:
 	default:
-		return e.halt("CheckGate returned an unknown exec_mode", fmt.Errorf("%w: %q", ErrUnsupportedExecMode, gate.ExecMode))
+		return e.halt("CheckGate returned an unknown exec_mode", fmt.Errorf("%q", mode))
 	}
 	if !utf8.ValidString(gate.StepKind) {
 		return e.halt("CheckGate returned an invalid step_kind", nil)
@@ -154,12 +155,24 @@ func (e *Engine) runStep(gate abi.GateDecision) error {
 	}
 
 	e.phase(3)
+	if mode == abi.ExecSimultaneous {
+		return r.simultaneous(ordered)
+	}
 	for _, in := range ordered {
 		if err := r.action(in); err != nil {
 			return err
 		}
 	}
+	if err := r.endHooks(); err != nil {
+		return err
+	}
+	return r.finish()
+}
 
+// endHooks is Phase 4: the end-of-step hooks of this kind of step, and the
+// events that they or the actions made due at once.
+func (r *run) endHooks() error {
+	e := r.e
 	e.phase(4)
 	for _, h := range e.manifest.OnStepEnd {
 		if len(h.StepKinds) == 0 || slices.Contains(h.StepKinds, r.kind) {
@@ -168,10 +181,7 @@ func (e *Engine) runStep(gate abi.GateDecision) error {
 			}
 		}
 	}
-	if err := r.advance(r.time); err != nil {
-		return err
-	}
-	return r.finish()
+	return r.advance(r.time)
 }
 
 // RequestRef names a pending request unambiguously in GateDecision.RunRequestIDs
@@ -283,39 +293,43 @@ func (r *run) settle(in *input, status, code, msg string) {
 	r.settled = append(r.settled, settlement{in, Result{Status: status, Code: code, Message: msg, Step: r.next}})
 }
 
-// action runs one arbitrated action. Any failure discards only this action's
-// changes; the error is non-nil only if the whole run must halt.
-func (r *run) action(in *input) error {
+// callVerb asks once more whether the actor may use the verb, and runs it on the
+// world as it is staged now. It changes nothing but the ID counters.
+func (r *run) callVerb(in *input) (w *execWorld, out abi.ExecOutput, can bool, err error) {
 	req := in.request()
 	rt := r.e.cart.Runtime
+	a, ok := r.ov.GetActor(req.ActorID)
+	if !ok || !a.Active || a.Role != req.Role {
+		return nil, out, false, nil
+	}
+	if can, err = guard(func() (bool, error) { return rt.CanUse(req.ActorID, req.Role, req.Verb, r.world()) }); err != nil || !can {
+		return nil, out, can, err
+	}
+	w = &execWorld{world: *r.world()}
+	out, err = guard(func() (abi.ExecOutput, error) {
+		return rt.CallVerb(req.Verb, abi.ExecInput{Step: r.step, Time: r.time, StepKind: r.kind, Seed: r.seed("verb", req.ActorID),
+			ActorID: req.ActorID, Role: req.Role, Verb: req.Verb, Args: abi.CloneMap(req.Args), World: w})
+	})
+	return w, out, true, err
+}
+
+// action runs one arbitrated action of a sequential step. Any failure discards only this action's
+// changes; the error is non-nil only if the whole run must halt.
+func (r *run) action(in *input) error {
 	sp := r.ov.Savepoint()
 	crash := func(err error) {
 		r.ov.Rollback(sp)
 		r.diagnose(in, "script_error", err.Error())
 		r.settle(in, store.StatusDropped, "script_error", "the action could not be processed")
 	}
-
-	can := false
-	if a, ok := r.ov.GetActor(req.ActorID); ok && a.Active && a.Role == req.Role {
-		var err error
-		if can, err = guard(func() (bool, error) { return rt.CanUse(req.ActorID, req.Role, req.Verb, r.world()) }); err != nil {
-			crash(err)
-			return nil
-		}
+	w, out, can, err := r.callVerb(in)
+	if err != nil {
+		crash(err)
+		return nil
 	}
 	if !can {
 		r.diagnose(in, "action_fizzled", "")
 		r.settle(in, store.StatusFizzled, "action_fizzled", "the action is no longer possible")
-		return nil
-	}
-
-	w := &execWorld{world: *r.world()}
-	out, err := guard(func() (abi.ExecOutput, error) {
-		return rt.CallVerb(req.Verb, abi.ExecInput{Step: r.step, Time: r.time, StepKind: r.kind, Seed: r.seed("verb", req.ActorID),
-			ActorID: req.ActorID, Role: req.Role, Verb: req.Verb, Args: abi.CloneMap(req.Args), World: w})
-	})
-	if err != nil {
-		crash(err)
 		return nil
 	}
 	if out.Error != "" {
@@ -323,7 +337,7 @@ func (r *run) action(in *input) error {
 		r.settle(in, store.StatusRejected, "rule_rejected", strings.ToValidUTF8(out.Error, "�"))
 		return nil
 	}
-	b := batch{id: req.RequestID, actor: req.ActorID, muts: out.Mutations}
+	b := batch{id: in.row.RequestID, actor: in.row.ActorID, muts: out.Mutations}
 	if err := r.stage(&b); err != nil {
 		crash(err)
 		return nil
@@ -505,8 +519,7 @@ func (r *run) stampEvents(evs []abi.Event, w *execWorld, causes []string) ([]abi
 	return out, nil
 }
 
-// finish is Phases 5 and 6: the final invariant check, the prompt bookkeeping
-// for the next gate, hashing, and the atomic commit.
+// finish is Phases 5 and 6. A world that a hook left broken halts the run.
 func (r *run) finish() error {
 	e := r.e
 	e.phase(5)
@@ -517,6 +530,13 @@ func (r *run) finish() error {
 	if !ok {
 		return e.halt("an end-of-step invariant is broken", errors.New(reason))
 	}
+	return r.commit()
+}
+
+// commit completes a step whose final world is known to be sound: the prompt
+// bookkeeping for the next gate, hashing, the atomic commit, and the wakes.
+func (r *run) commit() error {
+	e := r.e
 
 	// Ask the gate who is awaited next, so prompt steps are part of this
 	// step's hashed state.

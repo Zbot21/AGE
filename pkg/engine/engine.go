@@ -1,5 +1,5 @@
-// Package engine runs cartridges: it admits inputs, drives the 6-phase
-// sequential step pipeline over an in-memory world, and records, resumes,
+// Package engine runs cartridges: it admits inputs, drives the 6-phase step
+// pipeline, sequential or simultaneous, over an in-memory world, and records, resumes,
 // verifies and forks runs.
 package engine
 
@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/Zbot21/AGE/pkg/abi"
+	"github.com/Zbot21/AGE/pkg/conflict"
 	"github.com/Zbot21/AGE/pkg/store"
 )
 
@@ -83,10 +84,6 @@ func (e *HaltError) Error() string {
 }
 
 func (e *HaltError) Unwrap() error { return e.Err }
-
-// ErrUnsupportedExecMode is wrapped by the halt that follows a gate asking for
-// simultaneous execution, which arrives in Milestone 5.
-var ErrUnsupportedExecMode = errors.New("engine: unsupported exec_mode")
 
 // ErrClosed is returned after Close.
 var ErrClosed = errors.New("engine: closed")
@@ -259,6 +256,15 @@ func (e *Engine) setCartridge(c Cartridge) error {
 	}
 	m, err := guard(func() (abi.CartridgeManifest, error) { return c.Runtime.Manifest(), nil })
 	if err != nil {
+		return fmt.Errorf("engine: cartridge manifest: %w", err)
+	}
+	if m.ExecMode == "" {
+		m.ExecMode = abi.ExecSequential
+	}
+	if m.ExecMode != abi.ExecSequential && m.ExecMode != abi.ExecSimultaneous {
+		return fmt.Errorf("engine: cartridge manifest: unknown exec_mode %q", m.ExecMode)
+	}
+	if err := conflict.CheckPolicy(m.ConflictPolicy); err != nil {
 		return fmt.Errorf("engine: cartridge manifest: %w", err)
 	}
 	e.cart, e.manifest, e.decision = c, m, nil

@@ -952,16 +952,22 @@ func TestExecMode(t *testing.T) {
 	if !reflect.DeepEqual(saw, []int64{0, 1, 2, 3}) { // each action sees the one before it
 		t.Fatalf("actions saw %v", saw)
 	}
-	for _, md := range []string{abi.ExecSimultaneous, "parallel"} {
-		mode = ""
-		e := start(t, m, trio, Options{})
-		before := e.Last()
-		mode = md
-		_, err := e.SubmitAndRun(act("p1", "x", "go", 0, nil), act("p2", "x", "go", 0, nil))
-		wantHalt(t, err, "exec_mode")
-		if !errors.Is(err, ErrUnsupportedExecMode) || e.Last() != before {
-			t.Fatalf("%q: %v at %+v", md, err, e.Last())
-		}
+	saw = nil
+	mode = abi.ExecSimultaneous
+	if res, err := e.SubmitAndRun(act("p1", "s", "go", 2, nil), act("p2", "s", "go", 2, nil)); err != nil || res[1].Status != "committed" || num(peek(e), "pot", "n") != 6 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if !reflect.DeepEqual(saw, []int64{4, 4}) { // both see the start of the step
+		t.Fatalf("simultaneous actions saw %v", saw)
+	}
+	mode = ""
+	e = start(t, m, trio, Options{})
+	before := e.Last()
+	mode = "parallel"
+	_, err := e.SubmitAndRun(act("p1", "x", "go", 0, nil), act("p2", "x", "go", 0, nil))
+	wantHalt(t, err, "exec_mode")
+	if e.Last() != before {
+		t.Fatalf("%v at %+v", err, e.Last())
 	}
 }
 

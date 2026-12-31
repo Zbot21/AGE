@@ -500,3 +500,35 @@ func TestEmptyQueueKeepsCounters(t *testing.T) {
 		t.Fatalf("counters restarted: %s %s %s", s, x, e)
 	}
 }
+
+// Popping an event can be undone like any other change.
+func TestRollbackOfPoppedEvents(t *testing.T) {
+	ev := func(id string, due uint64) abi.Mutation {
+		return abi.Mutation{Op: "schedule_event", Scheduled: &abi.ScheduledEvent{EventID: id, DueTime: due, HookName: "h"}}
+	}
+	base := NewOverlay(NewWorldGraph())
+	if err := base.Apply([]abi.Mutation{ev("a", 1), ev("b", 2), ev("c", 3)}); err != nil {
+		t.Fatal(err)
+	}
+	base.Commit()
+	o := NewOverlay(base.base)
+	o.PopScheduled()
+	sp := o.Savepoint()
+	for range 2 {
+		if err := o.Apply([]abi.Mutation{ev("n", 2)}); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"b", "n", "c"} {
+			if got := o.PopScheduled(); got == nil || got.EventID != want {
+				t.Fatalf("popped %+v, want %s", got, want)
+			}
+		}
+		if o.PeekScheduled() != nil {
+			t.Fatal("the queue is not empty")
+		}
+		o.Rollback(sp)
+	}
+	if evs := o.ScheduledEvents(); len(evs) != 2 || evs[0].EventID != "b" {
+		t.Errorf("after the rollback: %+v", evs)
+	}
+}
