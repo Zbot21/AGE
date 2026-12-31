@@ -136,7 +136,8 @@ func TestLoader(t *testing.T) {
 			t.Errorf("%s: got %v, want an error about %q", name, err, tc.want)
 		}
 	}
-	for _, b := range [][]byte{nil, {1, 2, 3}, abi.AppendValue(nil, abi.Str("x")), abi.AppendValue(nil, abi.Map(obj{}))} {
+	for _, b := range [][]byte{nil, {1, 2, 3}, abi.AppendValue(nil, abi.Str("x")), abi.AppendValue(nil, abi.Map(obj{})),
+		abi.AppendValue(nil, abi.Map(obj{"files": abi.Map(obj{"cartridge.star": abi.Int(1)}), "config": abi.Map(nil)}))} {
 		if _, err := Load(b); err == nil {
 			t.Errorf("loaded bundle %x", b)
 		}
@@ -258,6 +259,58 @@ cartridge(name="t", version="1", check_gate=_gate, project_view=_view, hooks=[ho
 		if _, err := c.Runtime.CallHook("f", abi.ExecInput{World: w}); err == nil {
 			t.Errorf("a hook may %s", bad)
 		}
+	}
+}
+
+// Every query returns new records, so they compare by what they say.
+func TestRecordsCompareByValue(t *testing.T) {
+	w := newWorld(t, abi.Mutation{Op: "create", EntityID: "a", Kind: "k"}, abi.Mutation{Op: "create", EntityID: "b", Kind: "k"},
+		abi.Mutation{Op: "link", Relation: &abi.RelationDelta{FromID: "a", RelType: "r", ToID: "b", Meta: obj{"n": abi.Int(1)}}},
+		abi.Mutation{Op: "link", Relation: &abi.RelationDelta{FromID: "b", RelType: "r", ToID: "a"}},
+		abi.Mutation{Op: "spawn_actor", Actor: &abi.ActorRecord{ActorID: "p", Role: "x"}})
+	v, err := eval(t, w, `
+r, s = world.out_edges("a", "r")[0], world.out_edges("b", "r")[0]
+a, b = world.get_entity("a"), world.get_entity("b")
+return [r == world.out_edges("a", "r")[0], r in world.in_edges("b", "r"), r != s, r in world.out_edges("b", "r"),
+    a == world.entities_by_kind("k")[0], a == b, world.actors()[0] == world.actors()[0], a in [b, a],
+    world == world, ctx == ctx, a == None, a == r, evt.public("x") == evt.public("x"),
+    lens.entity("e", "k", {}, tags = ["b", "a", "b"], owner_role = "o") == lens.entity("e", "k", {}, tags = ["a", "b"], owner_role = "o")]`)
+	if want := "[True, True, True, False, True, False, True, True, True, True, False, False, False, True]"; err != nil || v.String() != want {
+		t.Errorf("got %v, %v\nwant %s", v, err, want)
+	}
+	if _, err := eval(t, w, `return world.get_entity("a") < world.get_entity("b")`); err == nil {
+		t.Error("entities have an order")
+	}
+}
+
+func TestRuntimeAnswersAreComplete(t *testing.T) {
+	c := loadSrc(t, `
+FIXED = gate.wait({"p": ["go"]})
+def g(world, pending, controls):
+    return gate.run("turn", 1, awaited = None) if pending else FIXED
+def v(ctx, world):
+    return lens.view()
+cartridge(name="t", version="1", check_gate=g, project_view=v, validate=lambda world, dirty: len(dirty.entity_ids) == 0)`)
+	w := newWorld(t)
+	for ids, want := range map[string]string{"": "true ", "x": "false an invariant is broken"} {
+		ok, why, err := c.Runtime.ValidateInvariants(w, abi.DirtySet{EntityIDs: strings.Fields(ids)})
+		if got := fmt.Sprint(ok, " ", why); err != nil || got != want {
+			t.Errorf("validate: %q, %v, want %q", got, err, want)
+		}
+	}
+	if v, err := c.Runtime.ProjectView("p", "x", w); err != nil || v.Step != 7 || v.Time != 9 || v.StepKind != "turn" {
+		t.Errorf("view %+v, %v", v, err)
+	}
+	d, err := c.Runtime.CheckGate(w, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.AwaitedActors[0].AllowedVerbs[0] = "changed"
+	if d, _ = c.Runtime.CheckGate(w, nil, nil); d.AwaitedActors[0].AllowedVerbs[0] != "go" {
+		t.Error("a caller changed the cartridge's own decision")
+	}
+	if _, err := c.Runtime.CheckGate(w, []abi.ActionRequest{{}}, nil); err != nil {
+		t.Error(err)
 	}
 }
 

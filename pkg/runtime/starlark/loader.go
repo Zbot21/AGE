@@ -114,6 +114,11 @@ func openBundle(bundle []byte) (files, config map[string]abi.Value, err error) {
 	if f.Kind != abi.ValMap || c.Kind != abi.ValMap {
 		return nil, nil, errors.New("starlark: bad bundle: want files and config")
 	}
+	for name, src := range f.Map {
+		if src.Kind != abi.ValString {
+			return nil, nil, fmt.Errorf("starlark: bad bundle: %s is not text", name)
+		}
+	}
 	return f.Map, c.Map, nil
 }
 

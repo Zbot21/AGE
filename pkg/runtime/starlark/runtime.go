@@ -91,7 +91,14 @@ func (r *Runtime) CheckGate(w abi.WorldReadOnly, pending []abi.ActionRequest, co
 	if !ok {
 		return abi.GateDecision{}, fmt.Errorf("check_gate returned %s, want gate.*", v.Type())
 	}
-	return *d, nil
+	// The script may have built this decision when it was loaded.
+	out := *d
+	out.RunRequestIDs = slices.Clone(d.RunRequestIDs)
+	out.AwaitedActors = slices.Clone(d.AwaitedActors)
+	for i := range out.AwaitedActors {
+		out.AwaitedActors[i].AllowedVerbs = slices.Clone(out.AwaitedActors[i].AllowedVerbs)
+	}
+	return out, nil
 }
 
 func (r *Runtime) CanUse(actorID, role, verb string, w abi.WorldReadOnly) (bool, error) {
@@ -250,7 +257,10 @@ func (r *Runtime) ValidateInvariants(w abi.WorldReadOnly, dirty abi.DirtySet) (b
 	case starlark.NoneType:
 		return true, "", nil
 	case starlark.Bool:
-		return bool(v), "an invariant is broken", nil
+		if v {
+			return true, "", nil
+		}
+		return false, "an invariant is broken", nil
 	case starlark.String:
 		return false, string(v), nil
 	}
@@ -269,6 +279,7 @@ func (r *Runtime) ProjectView(actorID, role string, w abi.WorldReadOnly) (abi.St
 	}
 	// The script may have built this view, or parts of it, when it was loaded.
 	out := *view
+	out.Step, out.Time, out.StepKind = w.Step(), w.Time(), w.StepKind()
 	out.Entities = cloneAll(view.Entities, cloneEntity)
 	out.Relations = cloneAll(view.Relations, cloneRelation)
 	out.Actors = slices.Clone(view.Actors)
@@ -308,9 +319,7 @@ func (r *Runtime) CallBot(name string, in abi.BotInput) (abi.ActionRequest, erro
 	if !ok {
 		return abi.ActionRequest{}, fmt.Errorf("bot %q returned %s, want action(...)", name, v.Type())
 	}
-	out := *a
-	out.ActorID, out.Role, out.BasisStep, out.ModelID = in.ActorID, in.Role, in.Step, "bot:"+name
-	return out, nil
+	return *a, nil // the engine fills in who acts
 }
 
 // DefaultAction returns nil when the cartridge has no default for the actor.
@@ -326,9 +335,7 @@ func (r *Runtime) DefaultAction(actorID, role string, w abi.WorldReadOnly) (*abi
 	if !ok {
 		return nil, fmt.Errorf("default_action returned %s, want action(...) or None", v.Type())
 	}
-	out := *a
-	out.ActorID, out.Role, out.BasisStep = actorID, role, w.Step()
-	return &out, nil
+	return a, nil // the engine takes the verb and the args and fills in the rest
 }
 
 // ResolveConflicts arrives with a later milestone.

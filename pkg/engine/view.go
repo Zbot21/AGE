@@ -85,6 +85,7 @@ func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 	if err != nil {
 		return v, err
 	}
+	seen := v // what resolvers get, here as at admission: the bare projection
 	v.Status = gate.Status
 	i := slices.IndexFunc(gate.AwaitedActors, func(a abi.AwaitedActor) bool { return a.ActorID == actorID })
 	if v.Affordances != nil || i < 0 || gate.Status == abi.GateEnded || !actor.Active {
@@ -111,7 +112,7 @@ func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 				continue
 			}
 			choices, err := guard(func() ([]string, error) {
-				return e.cart.Runtime.ResolveEnum(actorID, actor.Role, p.ResolverName, v)
+				return e.cart.Runtime.ResolveEnum(actorID, actor.Role, p.ResolverName, seen)
 			})
 			if err != nil {
 				return v, err

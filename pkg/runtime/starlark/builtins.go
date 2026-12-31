@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
@@ -366,6 +367,9 @@ var rngModule = module("rng", map[string]builtinFunc{
 type awaitedV []abi.AwaitedActor // a dict of actor ID to allowed verbs
 
 func (p *awaitedV) Unpack(v starlark.Value) error {
+	if v == starlark.None {
+		return nil
+	}
 	d, ok := v.(*starlark.Dict)
 	if !ok {
 		return fmt.Errorf("got %s, want a dict of actor id to verbs", v.Type())
@@ -525,13 +529,14 @@ var lensModule = module("lens", map[string]builtinFunc{
 	},
 	// entity shows only the props and tags named here.
 	"entity": func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-		var id, kind string
+		var id, kind, owner string
 		var props mapV
 		var tags stringsV
-		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "id", &id, "kind", &kind, "props?", &props, "tags?", &tags); err != nil {
+		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "id", &id, "kind", &kind, "props?", &props, "tags?", &tags, "owner_role?", &owner); err != nil {
 			return nil, err
 		}
-		return wrapEntity(&abi.Entity{ID: id, Kind: kind, Props: props, Tags: tags}), nil
+		slices.Sort(tags)
+		return wrapEntity(&abi.Entity{ID: id, Kind: kind, OwnerRole: owner, Props: props, Tags: slices.Compact(tags)}), nil
 	},
 	"relation": func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		var r abi.Relation

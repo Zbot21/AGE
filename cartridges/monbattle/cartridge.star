@@ -77,6 +77,10 @@ def use_move(ctx, world, args):
         perform(ctx, world, args["move"], user, active(world, foe), foe),
     ]
 
+def can_switch(ctx, world):
+    out = active(world, ctx.actor_id).id
+    return any([m.id != out and m.get("hp") > 0 for m in team(world, ctx.actor_id)])
+
 def switch_monster(ctx, world, args):
     trainer, old, new = trainer_id(ctx.actor_id), active(world, ctx.actor_id), world.get_entity(args["monster"])
     if new.id == old.id or new.get("hp") == 0:
@@ -142,7 +146,7 @@ cartridge(
     resolvers = {"moves": moves, "bench": bench, "monsters": monsters},
     verbs = [
         verb("use_move", use_move, roles = ["player"], can_use = can_move, params = [param.dynamic_enum("move", "moves")], description = "Attack, guard or change the weather."),
-        verb("switch_monster", switch_monster, roles = ["player"], params = [param.dynamic_enum("monster", "bench")], description = "Send another monster in."),
+        verb("switch_monster", switch_monster, roles = ["player"], can_use = can_switch, params = [param.dynamic_enum("monster", "bench")], description = "Send another monster in."),
     ] + DM_VERBS,
     hooks = [hook("guard_expires", guard_expires), hook("hazard_expires", hazard_expires)],
     on_step_end = [

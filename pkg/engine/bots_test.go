@@ -221,3 +221,28 @@ func TestReservedRequestIDs(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Resolvers see the bare projection, in a view as at admission.
+func TestResolversSeeOneView(t *testing.T) {
+	m := guess(0)
+	m.verbs = append(m.verbs, abi.VerbSpec{Name: "pick", Roles: []string{"player"}, Params: []abi.ParamSpec{{Name: "x", Type: "dynamic_enum", ResolverName: "r"}}})
+	m.gate = func(abi.WorldReadOnly, []abi.ActionRequest, []abi.ControlInput) (abi.GateDecision, error) {
+		return abi.GateDecision{Status: abi.GateWait, AwaitedActors: []abi.AwaitedActor{{ActorID: "p1", AllowedVerbs: []string{"say", "pick"}}}}, nil
+	}
+	calls := 0
+	m.enum = func(_, _ string, v abi.StateSnapshot) ([]string, error) {
+		calls++
+		if len(v.Affordances) != 0 || v.Status != "" {
+			t.Errorf("call %d: a resolver was given affordances %v and status %q", calls, v.Affordances, v.Status)
+		}
+		return []string{"a"}, nil
+	}
+	e := start(t, m, trio, Options{})
+	v, err := e.View("p1")
+	if err != nil || len(v.Affordances) != 2 || v.Status != abi.GateWait {
+		t.Fatalf("%+v, %v", v, err)
+	}
+	if _, err := e.Submit(act("p1", "a", "pick", 0, props{"x": abi.Str("a")})); err != nil || calls != 2 {
+		t.Errorf("%d calls, %v", calls, err)
+	}
+}

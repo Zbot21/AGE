@@ -55,8 +55,7 @@ def siphon(ctx, world, spec, user, target, foe):
     heal = min(user.get("max_hp") - user.get("hp"), fx.div(amount, 2, 1))
     return [
         wound(ctx, spec, user, target, foe, amount),
-        mut.add(user, "hp", heal),
-        evt.scoped("healed", {"monster": user.id, "amount": heal}, actors = [ctx.actor_id], roles = ["dm"]),
+        [mut.add(user, "hp", heal), evt.scoped("healed", {"monster": user.id, "amount": heal}, actors = [ctx.actor_id], roles = ["dm"])] if heal else None,
     ]
 
 def call_weather(ctx, world, spec, user, target, foe):

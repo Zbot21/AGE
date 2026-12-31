@@ -170,6 +170,7 @@ def register_verbs(registry, roles = ["player"], forging = False, forge_roles = 
             lambda ctx, world, args: _post_message(ctx, world, args, phase_entity_id, forge_roles),
             roles = roles,
             params = params,
+            can_use = lambda ctx, world: _may_speak(world, ctx, "post_message", phase_entity_id),
             description = "Post a message to a channel.",
         ),
         verb(
@@ -177,12 +178,18 @@ def register_verbs(registry, roles = ["player"], forging = False, forge_roles = 
             lambda ctx, world, args: _pass(ctx, world, args, phase_entity_id),
             roles = roles,
             params = [param.string("note", required = False, description = "a brief cue for the others, such as: yields the floor")],
+            can_use = lambda ctx, world: _may_speak(world, ctx, "pass", phase_entity_id),
             description = "Say nothing more in this phase.",
         ),
     ])
     registry.setdefault("resolvers", {})[RESOLVER] = writable_channels
     registry.setdefault("hooks", []).append(hook(DELIVER, deliver))
     return registry
+
+def _may_speak(world, ctx, verb, phase_entity_id):
+    """Stops what was submitted in an earlier phase: the engine checks who may act when a request arrives, not when it runs."""
+    now = world.get_entity(phase_entity_id)
+    return not now or ctx.role in ALL_SEEING or (ctx.actor_id in _expected(now) and verb in now.get("allowed_verbs"))
 
 def writable_channels(ctx, view):
     return [e.id for e in view.entities if e.kind == "channel" and e.get("can_post")]
@@ -304,12 +311,24 @@ def deliver(ctx, world):
         mut.add_tag(e, ACTIVE),
         evt.emit("message_delivered", _payload(ch, e.props), visibility = _scope(ch, readers), salience = 20, caused_by = ctx.event.caused_by),
     ]
-    for entity_id, meta in members.items():  # it is news, even to those who have seen later messages
-        if meta.get("last_seen_seq", 0) >= seq:
+    # It is news to its readers, even if they have seen later messages. Nobody else
+    # may notice that anything came.
+    told = {a.entity_id: True for a in world.actors() if a.active and (a.actor_id in readers or _reads_all(ch, a.role))}
+    for entity_id, meta in members.items():
+        if entity_id in told and meta.get("last_seen_seq", 0) >= seq:
             out.append(mut.set_rel_meta(entity_id, "MEMBER_OF", ch, dict(meta, last_seen_seq = seq - 1)))
     return out
 
 # ---- gate ----
+
+def _expected(p):
+    """The actors a phase is waiting for."""
+    mode, active = p.get("mode"), p.get("active_actor_ids")
+    if mode == "talking_stick":
+        return [active[p.get("speaker_index") % len(active)]] if active else []
+    if mode == "open_floor":
+        return [a for a in active if a not in p.get("passed_actor_ids")]
+    return active
 
 def phase_gate(world, pending, controls, phase_entity_id = PHASE, step_kind = None, time_delta = None, referees = {}):
     """Decides from the phase entity alone who may act and what runs next.
@@ -319,25 +338,25 @@ def phase_gate(world, pending, controls, phase_entity_id = PHASE, step_kind = No
     simultaneous phase with whoever has submitted, as does its deadline. step_kind
     defaults to the phase's name; time_delta to 0 for talk and 1 for simultaneous phases.
     referees maps actors to verbs they may use although nobody waits for them; the
-    cartridge runs their requests itself before it asks phase_gate."""
+    cartridge runs their requests itself before it asks phase_gate.
+
+    A post_message or pass left over from an earlier phase, by someone who may not
+    use it now, is run in a step of kind "stale" and comes to nothing. Other verbs
+    of the cartridge stay queued until a phase allows them."""
     p = world.get_entity(phase_entity_id)
-    mode, active, verbs = p.get("mode"), p.get("active_actor_ids"), p.get("allowed_verbs")
+    ids, verbs = _expected(p), p.get("allowed_verbs")
     kinds = [c.kind for c in controls]
     ticked = "advance" in kinds
     pushed = ticked or "force_advance_step" in kinds
     kind = step_kind or p.get("name")
 
-    talk = mode in ("talking_stick", "open_floor")
-    if mode == "talking_stick":
-        ids = [active[p.get("speaker_index") % len(active)]] if active else []
-    elif mode == "open_floor":
-        ids = [a for a in active if a not in p.get("passed_actor_ids")]
-    else:
-        ids = active
     awaited = dict(referees, **{a: verbs for a in ids})
-    ready = [r for r in pending if r.actor_id in ids]
+    ready = [r for r in pending if r.actor_id in ids and r.verb in verbs]
+    stale = [r for r in pending if r not in ready and r.actor_id not in referees and r.verb in ("post_message", "pass")]
+    if stale and not pushed:  # a control belongs to the step it was meant for
+        return gate.run("stale", 0, requests = stale, awaited = awaited)
 
-    if talk:
+    if p.get("mode") in ("talking_stick", "open_floor"):
         if not ready and not pushed:
             return gate.wait(awaited)
         ready, delta = ready[:1], 0
@@ -382,7 +401,8 @@ def _project_channel(world, ch, me, role, members, meta, can_read, can_write, na
         if truth or (m.get("delivered") and (whole or (seq >= first and me.actor_id in m.get("readers", [])))):
             shown.append(m)
 
-    fresh = [i for i, m in enumerate(shown) if m.get("seq") > seen]
+    counted = whole or meta  # without a membership nothing says what is unread
+    fresh = [i for i, m in enumerate(shown) if m.get("seq") > seen] if counted else []
     start = max(0, len(shown) - k)
     if window_mode == "unread_or_last_k" and fresh and not truth:
         start = min(start, max(0, fresh[0] - overlap))
@@ -396,7 +416,7 @@ def _project_channel(world, ch, me, role, members, meta, can_read, can_write, na
     # What was compacted away is unread too. An archived seq is one that has no
     # entity left; before joining, or without a membership to count from, it is not theirs.
     archived, old = ch.get("archived_before_seq", 0), 0
-    if archived < first or not (whole or meta) or not can_read:
+    if archived < first or not counted or not can_read:
         archived = 0
     else:
         after = max(seen, first - 1)

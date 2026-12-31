@@ -129,12 +129,24 @@ func Play(e *engine.Engine, seats []Seat, term *Terminal) (engine.StepReport, er
 	}
 }
 
+// current gives the seats the roles their actors have now: the rules may change them.
+func current(e *engine.Engine, seats []Seat) []Seat {
+	seats = slices.Clone(seats)
+	for _, a := range e.Actors() {
+		if i := slices.IndexFunc(seats, func(s Seat) bool { return s.ActorID == a.ActorID }); i >= 0 {
+			seats[i].Role = a.Role
+		}
+	}
+	return seats
+}
+
 // round lets every absent actor choose once.
 func round(e *engine.Engine, seats []Seat, term *Terminal) error {
 	absent, err := e.Absent()
 	if err != nil {
 		return err
 	}
+	seats = current(e, seats)
 	bots := false
 	var people, referees []Seat
 	var missing []string

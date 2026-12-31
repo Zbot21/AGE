@@ -681,6 +681,16 @@ func TestHiddenBenchChangesNothing(t *testing.T) {
 	}
 }
 
+// Nobody is offered a switch without a monster to send in.
+func TestNoSwitchWithoutBench(t *testing.T) {
+	m := start(t, 1, teams(abi.List(mon("cragmaw", 84, false), mon("tidefin", 0, false)), roster("voltkit", "galewing")))
+	for who, want := range map[string]int{"p1": 1, "p2": 2} {
+		if got := m.view(who).Affordances; len(got) != want {
+			t.Errorf("%s may %+v", who, got)
+		}
+	}
+}
+
 func TestSpectator(t *testing.T) {
 	m := start(t, 3, nil)
 	v := m.view("fan")

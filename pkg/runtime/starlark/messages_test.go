@@ -298,6 +298,70 @@ func TestSubsetSimultaneous(t *testing.T) {
 	r.verify()
 }
 
+// A post left over from an earlier phase comes to nothing in the next one.
+func TestStalePosts(t *testing.T) {
+	r := open(t, nil)
+	queue := func(who, body string) abi.ActionRequest {
+		t.Helper()
+		q := r.request(who, "post_message", say("square", body))
+		if _, err := r.e.Submit(q); err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	status := func(q abi.ActionRequest, want string) {
+		t.Helper()
+		res, err := r.e.Submit(q) // a retry returns the first result
+		if err != nil || res[0].Status != want {
+			t.Errorf("post of %s: %+v, %v, want %s", q.ActorID, res, err, want)
+		}
+	}
+	step := func() {
+		t.Helper()
+		if _, err := r.e.Step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := queue("ann", "one"), queue("bob", "two")
+	step()
+	status(a, "committed")
+	status(b, "pending")
+	r.do("committed", "ref", "begin", obj{"name": abi.Str("vote"), "mode": abi.Str("all_simultaneous"), "actors": abi.Str("ann,bob"), "verbs": abi.Str("pass")})
+	step()
+	status(b, "fizzled") // bob is still active, but may not post any more
+	if row := r.e.Last(); row.StepKind != "stale" || row.Time != 0 {
+		t.Errorf("the leftover ran in %+v", row)
+	}
+	awaits(t, r, "ann", "bob")
+
+	r.begin("open_floor", "ann,bob,cat", "")
+	a, b = queue("ann", "three"), queue("cat", "four")
+	step()
+	r.begin("talking_stick", "ann,bob", "")
+	step()
+	status(a, "committed")
+	status(b, "fizzled") // cat is no longer in it
+	wantLines(t, "square", r.hot("dan", "square"), "1 ann: one", "2 ann: three")
+
+	// A control is not used up by clearing leftovers.
+	r.begin("open_floor", "ann,bob", "")
+	queue("ann", "five")
+	b = queue("bob", "six")
+	step()
+	r.begin("talking_stick", "ann", "")
+	if _, err := r.e.Control(abi.ControlInput{Kind: "advance", ActorID: "ref"}); err != nil {
+		t.Fatal(err)
+	}
+	step()
+	if r.e.Last().Time != 1 {
+		t.Errorf("the clock was not advanced: %+v", r.e.Last())
+	}
+	status(b, "pending")
+	step()
+	status(b, "fizzled")
+	r.verify()
+}
+
 func TestCapsAndLocks(t *testing.T) {
 	r := open(t, obj{"limits": abi.Map(obj{
 		"square": abi.Map(obj{"max_msgs_per_actor_per_phase": abi.Int(2), "max_msgs_per_phase": abi.Int(3), "max_body_bytes": abi.Int(4)}),
@@ -466,6 +530,28 @@ func TestDelayedDelivery(t *testing.T) {
 		t.Errorf("delivered: %+v", m[0])
 	}
 
+	// Nobody but its readers can notice the arrival, and for them it is news.
+	unread := func(who string) int64 { return r.channel(who, "den")["unread_count"].Int64 }
+	quiet := open(t, nil)
+	quiet.do("committed", "ann", "post_message", letter)
+	quiet.enroll("dan", "den", true)
+	quiet.enroll("cat", "den", false)
+	quiet.say("bob", "den", "x")
+	quiet.say("cat", "den", "y")
+	view := func(who string) string {
+		b, _ := json.Marshal(quiet.channel(who, "den"))
+		return string(b)
+	}
+	dan, cat, heard := view("dan"), view("cat"), len(quiet.chronicle("cat"))
+	quiet.control("advance")
+	quiet.control("advance")
+	if view("dan") != dan || view("cat") != cat || len(quiet.chronicle("cat")) != heard {
+		t.Errorf("the arrival shows to those it is hidden from:\n%s\n%s\n%s\n%s", dan, view("dan"), cat, view("cat"))
+	}
+	if unread("bob") == 0 || unread("dan") != 0 {
+		t.Errorf("unread: bob %d, dan %d", unread("bob"), unread("dan"))
+	}
+
 	// The cause is whole for those who saw the posting, and scrubbed for the rest.
 	causes := func(who string) (posted string, by []string) {
 		for _, ev := range r.chronicle(who) {
@@ -526,14 +612,18 @@ func converse(r *room) {
 // at any window the view shows a tail of the chronicle's transcript, and that
 // transcript is the same for every window.
 func TestHotWindowIsUnobservable(t *testing.T) {
-	type reading struct{ hot, archive map[string][]string }
+	type reading struct {
+		hot, archive map[string][]string
+		unread       map[string]int64
+	}
 	read := func(window int64) (*room, reading) {
 		r := open(t, obj{"hot_window": abi.Int(window), "window": abi.Map(obj{"k": abi.Int(1000), "max_bytes": abi.Int(1 << 20)})})
 		converse(r)
-		out := reading{map[string][]string{}, map[string][]string{}}
+		out := reading{map[string][]string{}, map[string][]string{}, map[string]int64{}}
 		for _, who := range []string{"ann", "bob", "cat", "dan", "ref"} {
 			for _, ch := range []string{"square", "den", "lounge"} {
 				out.hot[who+" "+ch], out.archive[who+" "+ch] = r.hot(who, ch), r.archive(who, ch)
+				out.unread[who+" "+ch] = r.channel(who, ch)["unread_count"].Int64
 			}
 		}
 		r.verify()
@@ -548,6 +638,9 @@ func TestHotWindowIsUnobservable(t *testing.T) {
 		}
 		if !slices.Equal(all.hot[key], whole) {
 			t.Errorf("%s: with nothing compacted the view has\n%q\nand the chronicle\n%q", key, all.hot[key], whole)
+		}
+		if few.unread[key] != all.unread[key] {
+			t.Errorf("%s: %d unread, or %d with everything in the world", key, few.unread[key], all.unread[key])
 		}
 		tail := few.hot[key]
 		if len(tail) > 4 || len(tail) > len(whole) || !slices.Equal(tail, whole[len(whole)-len(tail):]) {

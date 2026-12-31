@@ -47,6 +47,7 @@ def begin(ctx, world, args):
         active_actor_ids = args["actors"].split(","),
         active_channel_ids = args["channels"].split(",") if args.get("channels") else [],
         deadline_time = args.get("deadline") or 0,
+        allowed_verbs = (args.get("verbs") or "post_message,pass").split(","),
     )
 
 def dm(name, f, *params):
@@ -56,7 +57,7 @@ REFEREE = [
     dm("enroll", enroll, param.string("who"), param.string("channel"), param.bool("hidden")),
     dm("kill", kill, param.string("who")),
     dm("lock", lock, param.string("channel"), param.bool("locked")),
-    dm("begin", begin, param.string("name"), param.string("mode"), param.string("actors"), param.string("channels", required = False), param.int("deadline", required = False)),
+    dm("begin", begin, param.string("name"), param.string("mode"), param.string("actors"), param.string("channels", required = False), param.string("verbs", required = False), param.int("deadline", required = False)),
 ]
 
 def check_gate(world, pending, controls):

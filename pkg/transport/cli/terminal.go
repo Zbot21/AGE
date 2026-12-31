@@ -26,7 +26,7 @@ type Terminal struct {
 	out     io.Writer
 	session string            // makes request IDs unique across resumes
 	n       int               // requests made
-	seen    map[string]uint64 // last chronicle seq shown, by actor
+	seen    map[string]uint64 // last chronicle seq shown, by actor and role: a new role renumbers it
 }
 
 // NewTerminal returns a terminal over a pair of streams.
@@ -60,7 +60,7 @@ func (t *Terminal) turn(e *engine.Engine, s Seat) error {
 			return err
 		}
 		t.printf("\n=== %s (%s) | step %d, time %d ===\n", s.ActorID, s.Role, view.Step, view.Time)
-		if err := t.news(e, s.ActorID); err != nil {
+		if err := t.news(e, s); err != nil {
 			return err
 		}
 		t.printf("%s", Render(view))
@@ -138,7 +138,7 @@ func (t *Terminal) choose(e *engine.Engine, s Seat, view abi.StateSnapshot) (aga
 	if r := res[0]; r.Status == store.StatusPending || r.Status == store.StatusCommitted {
 		t.printf("  %s\n", r.Status)
 	} else {
-		t.printf("  %s: %s\n", r.Status, text(r.Message))
+		t.printf("  %s: %s\n", r.Status, plain(r.Message))
 		return true, nil
 	}
 	return s.Role == roleDM, nil
@@ -234,15 +234,16 @@ const newsPage = 200
 
 // news prints the chronicle events an actor has not been shown yet, numbered as
 // the actor's own chronicle numbers them.
-func (t *Terminal) news(e *engine.Engine, actorID string) error {
+func (t *Terminal) news(e *engine.Engine, s Seat) error {
+	key := s.ActorID + ":" + s.Role
 	for {
-		evs, err := e.Chronicle(actorID, t.seen[actorID], newsPage)
+		evs, err := e.Chronicle(s.ActorID, t.seen[key], newsPage)
 		if err != nil {
 			return err
 		}
 		for _, ev := range evs {
 			t.printf("%s\n", RenderEvent(ev))
-			t.seen[actorID] = ev.Seq
+			t.seen[key] = ev.Seq
 		}
 		if len(evs) < newsPage {
 			return nil
@@ -252,12 +253,12 @@ func (t *Terminal) news(e *engine.Engine, actorID string) error {
 
 // Finish shows everybody at the terminal how the run stands now.
 func (t *Terminal) Finish(e *engine.Engine, seats []Seat) error {
-	for _, s := range seats {
+	for _, s := range current(e, seats) {
 		if s.Driver != DriverCLI {
 			continue
 		}
 		t.printf("\n=== %s (%s) | the end ===\n", s.ActorID, s.Role)
-		if err := t.news(e, s.ActorID); err != nil {
+		if err := t.news(e, s); err != nil {
 			return err
 		}
 	}
@@ -278,8 +279,8 @@ func Render(v abi.StateSnapshot) string {
 	var b strings.Builder
 	for _, e := range v.Entities {
 		fmt.Fprintf(&b, "  %s %s  %s", text(e.Kind), text(e.ID), fields(e.Props))
-		if len(e.Tags) > 0 {
-			fmt.Fprintf(&b, " #%s", text(strings.Join(e.Tags, " #")))
+		for _, tag := range e.Tags {
+			fmt.Fprintf(&b, " #%s", text(tag))
 		}
 		b.WriteByte('\n')
 	}
@@ -324,10 +325,18 @@ func show(v abi.Value) string {
 	return "none"
 }
 
-// text quotes a string that could act on the terminal or be taken for layout:
-// other actors may have written it.
+// text quotes a string that could act on the terminal or be taken for several
+// fields: other actors may have written it.
 func text(s string) string {
-	if s == "" || strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) || r == '"' }) {
+	if s == "" || strings.ContainsAny(s, " =,[]{}#\"") {
+		return strconv.Quote(s)
+	}
+	return plain(s)
+}
+
+// plain quotes only what could act on the terminal.
+func plain(s string) string {
+	if strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) {
 		return strconv.Quote(s)
 	}
 	return s

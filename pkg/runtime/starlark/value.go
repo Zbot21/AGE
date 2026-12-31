@@ -184,6 +184,41 @@ func (r record) Attr(name string) (starlark.Value, error) {
 	return nil, nil
 }
 
+// CompareSameType compares the facts of the world by value, because every query
+// returns new records. Anything else equals only itself.
+func (r record) CompareSameType(op syntax.Token, y starlark.Value, _ int) (bool, error) {
+	eq, other := false, y.(record).raw
+	raw := r.raw
+	if r.kind != y.(record).kind {
+		raw = nil // equals nothing
+	}
+	switch a := raw.(type) {
+	case nil:
+	case *abi.Entity:
+		b := other.(*abi.Entity)
+		eq = a == b || a.ID == b.ID && a.Kind == b.Kind && a.OwnerRole == b.OwnerRole && slices.Equal(a.Tags, b.Tags) && abi.Map(a.Props).Equal(abi.Map(b.Props))
+	case *abi.Relation:
+		b := other.(*abi.Relation)
+		eq = a.FromID == b.FromID && a.RelType == b.RelType && a.ToID == b.ToID && abi.Map(a.Meta).Equal(abi.Map(b.Meta))
+	case *abi.ActorRecord:
+		eq = *a == *other.(*abi.ActorRecord)
+	case *abi.ActionRequest:
+		b := other.(*abi.ActionRequest)
+		eq = a == b || a.ActorID == b.ActorID && a.RequestID == b.RequestID && a.Verb == b.Verb && abi.Map(a.Args).Equal(abi.Map(b.Args))
+	case abi.WorldReadOnly:
+		eq = true // a script is only ever given one
+	default:
+		eq = a == other
+	}
+	switch op {
+	case syntax.EQL:
+		return eq, nil
+	case syntax.NEQ:
+		return !eq, nil
+	}
+	return false, fmt.Errorf("%s %s %s not implemented", r.Type(), op, y.Type())
+}
+
 type attrs = map[string]func(record) starlark.Value
 
 // method exposes a builtin whose receiver is the record.

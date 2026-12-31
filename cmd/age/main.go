@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -165,19 +164,33 @@ func runCmd(args []string, in io.Reader, out io.Writer) (err error) {
 		}
 		b = file
 	}
-	defer func() { err = errors.Join(err, b.Close()) }()
 	e, err := engine.New(b, cart, actors, opts)
 	if err != nil {
+		err = errors.Join(err, b.Close())
+		if !*memory { // nothing in it can be resumed
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				os.Remove(*db + suffix)
+			}
+		}
 		return err
 	}
+	defer func() { err = errors.Join(err, b.Close()) }()
 	return play(e, seats, *db, in, out)
 }
 
 // play connects the seats, runs the engine and reports how it stopped.
 func play(e *engine.Engine, seats []cli.Seat, db string, in io.Reader, out io.Writer) (err error) {
 	defer func() { err = errors.Join(err, e.Close()) }()
-	if err := cli.Connect(e, seats); err != nil {
-		return err
+	if len(seats) > 0 { // nobody connects to a run that has ended
+		v, err := e.View(seats[0].ActorID)
+		if err != nil {
+			return err
+		}
+		if v.Status != abi.GateEnded {
+			if err := cli.Connect(e, seats); err != nil {
+				return err
+			}
+		}
 	}
 	term := cli.NewTerminal(in, out)
 	rep, err := cli.Play(e, seats, term)
@@ -287,9 +300,13 @@ func replayCmd(args []string, _ io.Reader, out io.Writer) (err error) {
 	}
 	defer func() { err = errors.Join(err, b.Close()) }()
 	opts := engine.VerifyOptions{StarlarkVersion: starlark.Version}
-	if *fromCheckpoint {
-		latest := uint64(math.MaxInt64)
-		opts.FromCheckpoint = &latest
+	if *fromCheckpoint { // the latest one with steps after it, if there are any
+		last, err := b.LastStep()
+		if err != nil {
+			return err
+		}
+		before := max(last.Step, 1) - 1
+		opts.FromCheckpoint = &before
 	}
 	rep, err := engine.Verify(b, starlark.Load, opts)
 	if err != nil {

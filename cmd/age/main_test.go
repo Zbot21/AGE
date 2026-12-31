@@ -62,7 +62,10 @@ func TestRunReplayInspectFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantText(t, age(t, 0, "", "replay", "--verify", db), "verified steps 0 to", "every state_hash and events_hash matches")
-	wantText(t, age(t, 0, "", "replay", db, "--from-checkpoint", "--verify"), "verified steps")
+	wantText(t, age(t, 0, "", "replay", db, "--from-checkpoint", "--verify"), "verified steps 13 to 13 (1 steps")
+	every := db + "3" // a checkpoint at the very last step proves nothing by itself
+	age(t, 0, "", append(runArgs("--seed", "42", "--db", every, "--checkpoint-every", "1"), bots...)...)
+	wantText(t, age(t, 0, "", "replay", every, "--from-checkpoint", "--verify"), "verified steps 13 to 13 (1 steps")
 	info := age(t, 0, "", "inspect", db)
 	wantText(t, info, "run_id", "step", "time", "hash_version   AGE_MERKLE16_V1", "world_seed     42", "from step 0: monbattle 1.0.0, hash ", "engine "+engine.EngineVersion,
 		"starlark "+starlark.Version, "p1: player, driver bot:greedy", "entities       9", "relations      8", "events", "(0 pending actions)")
@@ -124,6 +127,10 @@ func TestUsageErrors(t *testing.T) {
 		}
 	}
 	bad := filepath.Join(t.TempDir(), "bad.db")
+	wantText(t, age(t, 1, "", runArgs("--seed", "1", "--db", bad, "--actor", "p1:player=bot:greedy")...), "exactly two") // fails in init
+	if left, _ := filepath.Glob(bad + "*"); len(left) != 0 {
+		t.Errorf("a run that could not start left %v", left)
+	}
 	wantText(t, age(t, 1, "", append(runArgs("--seed", "1", "--db", bad), "--actor", "p1:player=bot:genius", "--actor", "p2:player=cli")...), `no bot "genius"`)
 	if _, err := os.Stat(bad); err == nil {
 		t.Error("a run that could not start left a save file")
@@ -182,7 +189,11 @@ func TestInteractive(t *testing.T) {
 	out = age(t, 0, strings.Repeat("\n", 100), "resume", db, "--actor", "p1:player=bot:greedy")
 	wantText(t, out, "ended: ", "=== ref (dm) | the end ===", "match_over")
 	age(t, 0, "", "replay", "--verify", db)
+	before := age(t, 0, "", "inspect", db)
 	wantText(t, age(t, 0, "", "resume", db), "ended: ")
+	if after := age(t, 0, "", "inspect", db); after != before {
+		t.Errorf("looking at a finished run changed it:\n%s\n%s", before, after)
+	}
 }
 
 func copyCartridge(t *testing.T) string {
@@ -305,6 +316,8 @@ cartridge(name = "shout", version = "1", check_gate = g, project_view = v, init 
 	}
 	out := age(t, 0, "1\n\nhi \x1b[2J\nperhaps\ny\n5\n\n\n", "run", dir, "--seed", "1", "--memory-only", "--actor", "a:p=cli")
 	wantText(t, out, "a value is required", "want yes or no", "want a whole number", `text="hi \x1b[2J"`, `said="hi \x1b[2J"`, "loud=true")
+	out = age(t, 0, "1\nhi loud=true said=no\n\n\n\n", "run", dir, "--seed", "1", "--memory-only", "--actor", "a:p=cli")
+	wantText(t, out, `text="hi loud=true said=no"`)
 	if strings.ContainsRune(out, '\x1b') {
 		t.Error("an escape reached the terminal")
 	}

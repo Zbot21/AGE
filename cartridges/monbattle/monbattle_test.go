@@ -240,10 +240,9 @@ func TestShellGuardIgnoresReplacementStep(t *testing.T) {
 	if m.prop("mon_3", "guard").Bool {
 		t.Fatal("the guard outlived its two turns")
 	}
-	for _, ev := range m.chronicle("ref") {
-		if ev.Type == "guard_down" && ev.Time != 3 {
-			t.Errorf("the guard fell at time %d, want 3", ev.Time)
-		}
+	up, down := of(m.chronicle("ref"), "guard_up"), of(m.chronicle("ref"), "guard_down")
+	if len(up) != 1 || len(down) != 1 || down[0].Time != 3 || !slices.Equal(down[0].CausedBy, []string{up[0].EventID}) {
+		t.Errorf("the guard rose with %+v and fell with %+v", up, down)
 	}
 	m.verify()
 }
