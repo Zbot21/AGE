@@ -994,6 +994,8 @@ func TestObserverMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		served, _ := e.View("p1")
+		want, _ := ViewHash(served)
 		a, c := act("p1", "1", "go", 0, nil), act("p2", "1", "crash", 0, nil)
 		bad := act("p1", "2", "fly", 1, nil)
 		for _, q := range []*abi.ActionRequest{&a, &c, &bad} {
@@ -1011,6 +1013,10 @@ func TestObserverMetadata(t *testing.T) {
 			evs, _ := e.Chronicle(actor, 0, 0)
 			note(v)
 			note(evs)
+		}
+		rows, _ := b.InputsAfter(3, 10)
+		if !bytes.Equal(rows[0].ObservedViewHash, want) || len(want) != 32 || rows[1].ObservedViewHash != nil {
+			t.Fatalf("view hashes %x and %x, want %x and none", rows[0].ObservedViewHash, rows[1].ObservedViewHash, want)
 		}
 		audit, _ := b.Audit(1, 10) // step 0 prints pointers
 		note(audit)
@@ -1030,7 +1036,7 @@ func TestObserverMetadata(t *testing.T) {
 		t.Fatalf("%d rows, %v", len(rows), err)
 	}
 	for _, r := range rows { // the rejected one included
-		if r.Rationale != secret || r.ModelID != model || r.ObservedViewHash != nil {
+		if r.Rationale != secret || r.ModelID != model {
 			t.Errorf("logged %+v", r)
 		}
 	}

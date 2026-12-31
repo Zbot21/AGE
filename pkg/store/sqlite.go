@@ -1,9 +1,7 @@
 package store
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 	_ "modernc.org/sqlite" // pure-Go driver
@@ -61,7 +58,7 @@ CREATE TABLE engine_audit_log (
 	actor_id TEXT NOT NULL, mutations TEXT, events TEXT, detail TEXT NOT NULL);
 CREATE INDEX engine_audit_log_step ON engine_audit_log (step);
 CREATE TABLE chronicle_events (
-	seq INTEGER PRIMARY KEY, step INTEGER NOT NULL, time INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+	event_id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, step INTEGER NOT NULL, time INTEGER NOT NULL,
 	type TEXT NOT NULL, visibility TEXT NOT NULL, salience INTEGER NOT NULL DEFAULT 0,
 	caused_by_json TEXT, payload BLOB NOT NULL);
 CREATE INDEX chronicle_events_salience ON chronicle_events (salience DESC, step ASC);
@@ -98,14 +95,7 @@ func CreateSQLite(path string, meta Meta, opts SQLiteOptions) (*SQLite, error) {
 	if err != nil {
 		return nil, err
 	}
-	if meta.CreatedAt == "" {
-		meta.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	if meta.RunID == "" {
-		var id [16]byte
-		rand.Read(id[:])
-		meta.RunID = hex.EncodeToString(id[:])
-	}
+	meta = meta.identified()
 	var forkStep any
 	if meta.ForkStep != nil {
 		forkStep = int64(*meta.ForkStep)
@@ -277,8 +267,8 @@ func (w *writer) commit(c *Commit) {
 		if len(r.Event.CausedBy) > 0 {
 			causes = w.json(r.Event.CausedBy)
 		}
-		w.exec(`INSERT INTO chronicle_events (step, time, event_id, type, visibility, salience, caused_by_json, payload)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), int64(r.Time), r.Event.EventID, r.Event.Type,
+		w.exec(`INSERT INTO chronicle_events (seq, step, time, event_id, type, visibility, salience, caused_by_json, payload)
+			VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM chronicle_events), ?, ?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), int64(r.Time), r.Event.EventID, r.Event.Type,
 			w.json(r.Event.Visibility), r.Event.Salience, causes, w.encodeMap(r.Event.Payload))
 		for _, scope := range r.Event.Visibility {
 			w.exec(`INSERT INTO chronicle_scopes SELECT ?, seq FROM chronicle_events WHERE event_id = ?`, scope, r.Event.EventID)

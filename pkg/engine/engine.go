@@ -109,6 +109,14 @@ type Wake struct {
 	Awaited    bool // the gate is now waiting for this actor
 }
 
+// servedView is the hash of the last view served to an actor at one step.
+type servedView struct {
+	step uint64
+	hash []byte
+}
+
+const servedViewsKept = 8 // per actor
+
 type reqKey struct{ actor, request string }
 
 // input is a logged input that is not settled yet, or not yet written.
@@ -156,6 +164,8 @@ type Engine struct {
 	cache     map[reqKey]Result
 	cacheKeys []reqKey // insertion order
 
+	served map[string][]servedView // recent views per actor, oldest first
+
 	waiters map[reqKey][]chan Result
 	settled []reqKey // awaited requests settled but not yet durable
 	subs    map[*subscription]struct{}
@@ -182,7 +192,7 @@ func newEngine(b store.Backend, opts Options) (*Engine, error) {
 		opts: opts, backend: b, seed: meta.WorldSeed,
 		graph: store.NewWorldGraph(), hasher: store.NewWorldHasher(), promptVerbs: map[string][]string{},
 		byKey: map[reqKey]*input{}, cache: map[reqKey]Result{},
-		waiters: map[reqKey][]chan Result{}, subs: map[*subscription]struct{}{},
+		served: map[string][]servedView{}, waiters: map[reqKey][]chan Result{}, subs: map[*subscription]struct{}{},
 	}, nil
 }
 

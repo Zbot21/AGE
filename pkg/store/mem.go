@@ -24,7 +24,7 @@ type Mem struct {
 
 // NewMem returns an empty in-memory backend.
 func NewMem(meta Meta) *Mem {
-	return &Mem{meta: meta, byArrival: map[uint64]int{}, byRequest: map[[2]string]int{}}
+	return &Mem{meta: meta.identified(), byArrival: map[uint64]int{}, byRequest: map[[2]string]int{}}
 }
 
 func (m *Mem) Meta() (Meta, error)                   { return m.meta, nil }

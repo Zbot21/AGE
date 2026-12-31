@@ -182,7 +182,7 @@ func (e *Engine) admit(kind string, req abi.ActionRequest) error {
 	}
 	row := store.InputRow{RequestID: req.RequestID, BasisStep: req.BasisStep, ActorID: req.ActorID, Role: req.Role,
 		Kind: kind, Verb: req.Verb, Args: req.Args, Status: store.StatusPending,
-		Rationale: req.Rationale, ModelID: req.ModelID}
+		Rationale: req.Rationale, ModelID: req.ModelID, ObservedViewHash: e.observedView(req.ActorID, req.BasisStep)}
 	req.Rationale, req.ModelID = "", "" // nothing past the log may see them
 	replaced, rej, err := e.checkAdmission(&req)
 	if err != nil {

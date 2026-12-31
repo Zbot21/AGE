@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -19,9 +21,49 @@ func (e *Engine) project(actorID, role string, w *world) (abi.StateSnapshot, err
 }
 
 // View projects the world through an actor's lens on demand, entirely from RAM.
+// It remembers a hash of what it served, so that actions based on this step are
+// logged with proof of what their actor saw.
 func (e *Engine) View(actorID string) (abi.StateSnapshot, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	v, err := e.view(actorID)
+	if err != nil {
+		return v, err
+	}
+	hash, err := ViewHash(v)
+	if err != nil {
+		return v, err
+	}
+	seen := slices.DeleteFunc(e.served[actorID], func(s servedView) bool { return s.step == v.Step })
+	if len(seen) >= servedViewsKept {
+		seen = slices.Delete(seen, 0, 1)
+	}
+	e.served[actorID] = append(seen, servedView{v.Step, hash})
+	return v, nil
+}
+
+// ViewHash is the SHA-256 of a snapshot's canonical JSON (sorted map keys,
+// fixed field order), as stored in input_log.observed_view_hash.
+func ViewHash(v abi.StateSnapshot) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(b)
+	return sum[:], nil
+}
+
+// observedView returns the hash of the view served to the actor at step, if any.
+func (e *Engine) observedView(actorID string, step uint64) []byte {
+	for _, s := range e.served[actorID] {
+		if s.step == step {
+			return s.hash
+		}
+	}
+	return nil
+}
+
+func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 	if err := e.flush(); err != nil {
 		return abi.StateSnapshot{}, err
 	}

@@ -3,11 +3,14 @@ package store
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 )
@@ -22,6 +25,20 @@ type Meta struct {
 	ParentRunID string  // empty unless this run is a fork
 	ForkStep    *uint64 // nil unless this run is a fork
 	ForkNote    string
+}
+
+// identified fills in a new run's identity where the caller left it open.
+func (m Meta) identified() Meta {
+	m.HashVersion = HashVersion
+	if m.CreatedAt == "" {
+		m.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if m.RunID == "" {
+		var id [16]byte
+		rand.Read(id[:])
+		m.RunID = hex.EncodeToString(id[:])
+	}
+	return m
 }
 
 // CartridgeVersion is a versioned cartridge snapshot, in effect for every step
@@ -79,7 +96,7 @@ type InputRow struct {
 	Rationale string
 	ModelID   string
 	// ObservedViewHash is the SHA-256 of the view the transport served at
-	// BasisStep. Transports fill it from Milestone 3 on; until then it is nil.
+	// BasisStep, or nil if none was served. The engine fills it; no client can.
 	ObservedViewHash []byte
 }
 
