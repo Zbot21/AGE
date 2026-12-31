@@ -50,6 +50,23 @@ type Options struct {
 	// that the rules spawned, or that was there without a driver. Without OnToken
 	// no tokens are made. Run calls it, before it runs another step.
 	OnToken func(Credential)
+
+	// OnAssign, when non-nil, is invoked at startup, on resume, and whenever
+	// spawn_actor commits for every active actor not yet seated. It runs under
+	// the engine/host locks and must only return the SeatAssignment (never call
+	// into the engine or host). The host immediately binds the returned token,
+	// bot, or canonical ModelID before the actor's first turn.
+	OnAssign func(abi.ActorRecord) SeatAssignment
+
+	// OnSeated is called from Run (outside locks) after OnAssign seats an actor.
+	OnSeated func(AssignedSeat)
+
+	// OnRetire is called from Run (outside locks) after an actor is retired.
+	OnRetire func(actorID string)
+
+	// ShouldStop, when non-nil, is checked before committing each step; returning
+	// true pauses Run cleanly (used for stop.max_steps / stop.max_time / stop.max_cost_usd).
+	ShouldStop func() bool
 }
 
 // Credential lets a client act for an actor over the network. The token is
@@ -78,13 +95,14 @@ func stopped() *Error {
 
 // Host serves one engine to its remote actors.
 type Host struct {
-	e     *engine.Engine
-	opts  Options
-	marks marks
-	kick  chan struct{} // something was submitted
-	ctx   context.Context
-	stop  context.CancelFunc
-	logMu sync.Mutex
+	e        *engine.Engine
+	opts     Options
+	marks    marks
+	kick     chan struct{} // something was submitted
+	activity chan struct{} // action submitted, step committed, or control executed
+	ctx      context.Context
+	stop     context.CancelFunc
+	logMu    sync.Mutex
 
 	ended   chan struct{} // closed when Run finds that the run has ended
 	endOnce sync.Once
@@ -94,11 +112,21 @@ type Host struct {
 
 	// The engine changes these while it holds its own lock, so nobody may call it
 	// with this one held.
-	mu      sync.Mutex
-	tokens  map[[sha256.Size]byte]*remote // by hash of the token
-	remotes map[string]*remote            // who may act now
-	spawned []Credential                  // for OnToken
-	retired []*remote                     // to be logged as disconnected
+	mu          sync.Mutex
+	tokens      map[[sha256.Size]byte]*remote // by hash of the token
+	remotes     map[string]*remote            // who may act now
+	bots        map[string]string             // actor -> cartridge bot name ("" if driven in-process)
+	dynamicBots map[string]string             // dynamically assigned bots via OnAssign
+	spawned     []Credential                  // for OnToken
+	assigned    []AssignedSeat                // for OnSeated
+	retired     []*remote                     // to be logged as disconnected
+	retiredBots []retiredBot                  // dynamically assigned bots to disconnect
+	retiredIDs  []string                      // for OnRetire
+}
+
+type retiredBot struct {
+	actorID string
+	bot     string
 }
 
 // New prepares to serve e. Close releases it.
@@ -110,8 +138,13 @@ func New(e *engine.Engine, opts Options) (*Host, error) {
 		opts.Log = io.Discard
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]*remote{}, remotes: map[string]*remote{}, stdio: map[string]Remote{},
-		kick: make(chan struct{}, 1), ctx: ctx, stop: stop, ended: make(chan struct{})}
+	bots := make(map[string]string, len(opts.Bots))
+	for k, v := range opts.Bots {
+		bots[k] = v
+	}
+	h := &Host{e: e, opts: opts, tokens: map[[sha256.Size]byte]*remote{}, remotes: map[string]*remote{},
+		bots: bots, dynamicBots: map[string]string{}, stdio: map[string]Remote{},
+		kick: make(chan struct{}, 1), activity: make(chan struct{}, 1), ctx: ctx, stop: stop, ended: make(chan struct{})}
 	for _, r := range opts.Remotes {
 		sum := sha256.Sum256([]byte(r.Token))
 		a, ok := e.Actor(r.ActorID)
@@ -190,6 +223,9 @@ func (h *Host) run(ctx context.Context) (engine.StepReport, error) {
 		if err := ctx.Err(); err != nil {
 			return engine.StepReport{}, err
 		}
+		if h.opts.ShouldStop != nil && h.opts.ShouldStop() {
+			return engine.StepReport{Row: h.e.Last()}, context.Canceled
+		}
 		rep, err := h.e.Step()
 		if err == nil && rep.Status == abi.GateEnded {
 			h.endOnce.Do(func() { close(h.ended) })
@@ -199,6 +235,7 @@ func (h *Host) run(ctx context.Context) (engine.StepReport, error) {
 			return rep, err
 		}
 		if rep.Committed {
+			h.notifyActivity()
 			continue
 		}
 		acted, vacant, err := h.playBots()
@@ -228,7 +265,9 @@ func (h *Host) playBots() (acted bool, vacant []string, err error) {
 		return false, nil, err
 	}
 	for _, id := range absent {
-		bot, ok := h.opts.Bots[id]
+		h.mu.Lock()
+		bot, ok := h.bots[id]
+		h.mu.Unlock()
 		if !ok {
 			if _, err := h.remote(id); err != nil {
 				vacant = append(vacant, id)
@@ -452,6 +491,7 @@ func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, erro
 	res := results[0]
 	if res.Status == store.StatusPending {
 		h.Kick()
+		h.notifyActivity()
 		ctx, cancel := h.deadline(ctx, r)
 		defer cancel()
 		if res, err = h.e.Await(ctx, actorID, a.RequestID); err != nil {
@@ -565,6 +605,7 @@ func (h *Host) Control(ctx context.Context, actorID string, c abi.ControlInput) 
 		return nil, h.hide(err)
 	}
 	h.Kick()
+	h.notifyActivity()
 	return h.answer(actorID, since, Answer{Status: res.Status, RequestID: c.ControlID, Code: res.Code, Message: res.Message, Step: res.Step})
 }
 

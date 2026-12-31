@@ -28,6 +28,8 @@ const usage = `age runs deterministic simulations from cartridges.
           [--checkpoint-every N] [--audit-mode zstd|full|off]
           [--config <path.json> | --config-json <json>]
           --actor <id>:<role>=<driver> ... [network flags]
+  age run <world.yaml> [--validate [--skip-probe]] [--resume <save.sqlite>]
+          [--override-player-runners bot:<name>] [--keep-workdirs] [--memory-only]
   age resume <db> [--cartridge <dir>] [--actor <id>:<role>=<driver> ...]
           [--flush-every N] [--checkpoint-every N] [--audit-mode zstd|full|off]
           [network flags]
@@ -197,12 +199,28 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	audit := fs.String("audit-mode", string(store.AuditZstd), "")
 	configPath := fs.String("config", "", "")
 	configJSON := fs.String("config-json", "", "")
+	validate := fs.Bool("validate", false, "")
+	skipProbe := fs.Bool("skip-probe", false, "")
+	resume := fs.String("resume", "", "")
+	overrideRunners := fs.String("override-player-runners", "", "")
+	keepWorkDirs := fs.Bool("keep-workdirs", false, "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
 	net := networkFlags(fs)
-	dir, err := parse(fs, args, "cartridge directory")
+	dir, err := parse(fs, args, "cartridge directory or world YAML")
 	if err != nil {
 		return err
+	}
+	yf := yamlRunFlags{
+		validate:              *validate,
+		skipProbe:             *skipProbe,
+		resume:                *resume,
+		overridePlayerRunners: *overrideRunners,
+		keepWorkDirs:          *keepWorkDirs,
+		memoryOnly:            *memory,
+	}
+	if isYAMLTarget(dir, yf) {
+		return runYAML(dir, yf, out, errOut)
 	}
 	switch {
 	case !given(fs, "seed"):
