@@ -3,6 +3,7 @@ package starlark
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 
@@ -123,7 +124,42 @@ func relationMut(op string, withMeta bool) builtinFunc {
 	}
 }
 
-var mutModule = module("mut", map[string]builtinFunc{
+// lockable gives a mut.* builtin the keyword lock_key: actions of one
+// simultaneous step that use the same key are in conflict, whatever they change.
+func lockable(f builtinFunc) builtinFunc {
+	return func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		i := slices.IndexFunc(kwargs, func(kv starlark.Tuple) bool { return kv[0] == starlark.String("lock_key") })
+		if i < 0 {
+			return f(t, b, args, kwargs)
+		}
+		key, ok := starlark.AsString(kwargs[i][1])
+		if !ok || key == "" {
+			return nil, fmt.Errorf("%s: lock_key: want a string that is not empty", b.Name())
+		}
+		v, err := f(t, b, args, slices.Delete(slices.Clone(kwargs), i, i+1))
+		if err != nil {
+			return nil, err
+		}
+		first := v
+		if several, ok := v.(starlark.Tuple); ok {
+			first = several[0]
+		}
+		first.(record).raw.(*abi.Mutation).LockKey = key // nobody else has seen it yet
+		return v, nil
+	}
+}
+
+var mutModule = module("mut", mutBuiltins())
+
+func mutBuiltins() map[string]builtinFunc {
+	m := maps.Clone(unlocked)
+	for name, f := range m {
+		m[name] = lockable(f)
+	}
+	return m
+}
+
+var unlocked = map[string]builtinFunc{
 	"create": func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		var id, kind, owner string
 		var props mapV
@@ -194,7 +230,7 @@ var mutModule = module("mut", map[string]builtinFunc{
 		}
 		return mutation(abi.Mutation{Op: "cancel_event", Scheduled: &abi.ScheduledEvent{EventID: id}}), nil
 	},
-})
+}
 
 // ---- evt ----
 
@@ -316,7 +352,7 @@ func random(f func(r *rng, name string, args starlark.Tuple, kwargs []starlark.T
 	return func(t *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		r, ok := t.Local(rngLocal).(*rng)
 		if !ok {
-			return nil, fmt.Errorf("%s: only verbs, hooks, arbitrate and bots have a seed", b.Name())
+			return nil, fmt.Errorf("%s: only verbs, hooks, arbitrate, conflict resolvers and bots have a seed", b.Name())
 		}
 		return f(r, b.Name(), args, kwargs)
 	}
@@ -456,6 +492,51 @@ var reject = starlark.NewBuiltin("reject", func(_ *starlark.Thread, b *starlark.
 		return nil, errors.New("reject: message is empty")
 	}
 	return record{rejectKind, &msg}, nil
+})
+
+type batchIDsV []string // a list of batches or their IDs
+
+func (p *batchIDsV) Unpack(v starlark.Value) error {
+	vs, err := elements(v)
+	for _, e := range vs {
+		id, ok := starlark.AsString(e)
+		if r, isRec := e.(record); isRec && r.kind == batchKind {
+			id, ok = r.raw.(*abi.CandidateBatch).BatchID, true
+		}
+		if !ok {
+			return fmt.Errorf("got %s, want batch", e.Type())
+		}
+		*p = append(*p, id)
+	}
+	return err
+}
+
+// resolve is the answer of a conflict resolver. Every batch in a conflict must be
+// accepted or dropped, as a whole; the others are accepted unless dropped.
+// mutations and events are added on top.
+var resolveBuiltin = starlark.NewBuiltin("resolve", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	out := &abi.ConflictOutput{}
+	var muts, evs starlark.Value = starlark.None, starlark.None
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "accept?", (*batchIDsV)(&out.AcceptedBatchIDs), "drop?", (*batchIDsV)(&out.DroppedBatchIDs),
+		"mutations?", &muts, "events?", &evs); err != nil {
+		return nil, err
+	}
+	m, err := output(muts)
+	if err == nil && len(m.Events) > 0 {
+		err = errors.New("holds an event")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve: mutations: %w", err)
+	}
+	e, err := output(evs)
+	if err == nil && len(e.Mutations) > 0 {
+		err = errors.New("holds a mutation")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve: events: %w", err)
+	}
+	out.Mutations, out.Events = m.Mutations, e.Events
+	return record{resolveKind, out}, nil
 })
 
 // action is the choice of a bot or of default_action.

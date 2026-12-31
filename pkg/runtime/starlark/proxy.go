@@ -47,6 +47,9 @@ var (
 	cancelKind   = &recordKind{name: "cancellation"}  // *abi.ActionRequest
 	rejectKind   = &recordKind{name: "rejection"}     // *string
 	actionKind   = &recordKind{name: "action"}        // *abi.ActionRequest
+	batchKind    = &recordKind{name: "batch"}         // *abi.CandidateBatch
+	conflictKind = &recordKind{name: "conflict"}      // *abi.Conflict
+	resolveKind  = &recordKind{name: "resolution"}    // *abi.ConflictOutput
 	affordKind   = &recordKind{name: "affordance"}    // *abi.Affordance
 )
 
@@ -55,6 +58,9 @@ func wrapRelation(r *abi.Relation) starlark.Value     { return record{relationKi
 func wrapActor(a *abi.ActorRecord) starlark.Value     { return record{actorKind, a} }
 func wrapRequest(r *abi.ActionRequest) starlark.Value { return record{requestKind, r} }
 func wrapControl(c *abi.ControlInput) starlark.Value  { return record{controlKind, c} }
+
+func wrapBatch(b *abi.CandidateBatch) starlark.Value { return record{batchKind, b} }
+func wrapConflict(c *abi.Conflict) starlark.Value    { return record{conflictKind, c} }
 
 func wrapEntities(es []*abi.Entity) starlark.Value {
 	return newList(es, func(e **abi.Entity) starlark.Value { return wrapEntity(*e) })
@@ -110,7 +116,7 @@ func idMethod(name string, params int, f func(ids abi.IDAllocator, prefix string
 		}
 		ids := r.raw.(*callCtx).ids
 		if ids == nil {
-			return nil, errors.New("IDs can only be allocated by verbs and hooks")
+			return nil, errors.New("IDs can only be allocated by verbs, hooks and conflict resolvers")
 		}
 		return starlark.String(f(ids, prefix)), nil
 	})
@@ -218,6 +224,69 @@ func init() {
 				return t
 			})
 		}),
+	}
+	batchKind.attrs = attrs{
+		"batch_id": attr(func(b *abi.CandidateBatch) starlark.Value { return str(b.BatchID) }),
+		"source":   attr(func(b *abi.CandidateBatch) starlark.Value { return str(b.Source) }),
+		"actor_id": attr(func(b *abi.CandidateBatch) starlark.Value { return optional(b.ActorID) }),
+		"verb":     attr(func(b *abi.CandidateBatch) starlark.Value { return optional(b.Verb) }),
+		"priority": attr(func(b *abi.CandidateBatch) starlark.Value { return starlark.MakeInt(b.Priority) }), // 0 is the highest
+		"mutations": attr(func(b *abi.CandidateBatch) starlark.Value {
+			return newList(b.Mutations, func(m *abi.Mutation) starlark.Value { return record{mutationKind, m} })
+		}),
+		"events": attr(func(b *abi.CandidateBatch) starlark.Value {
+			return newList(b.Events, func(e *abi.Event) starlark.Value { return record{eventKind, e} })
+		}),
+		"meta": attr(func(b *abi.CandidateBatch) starlark.Value { return toDict(b.Meta) }),
+	}
+	conflictKind.attrs = attrs{
+		"conflict_key": attr(func(c *abi.Conflict) starlark.Value { return str(c.ConflictKey) }),
+		"kind":         attr(func(c *abi.Conflict) starlark.Value { return str(c.Kind) }),
+		"batch_ids":    attr(func(c *abi.Conflict) starlark.Value { return stringList(c.BatchIDs) }), // highest priority first
+	}
+	// Attributes that the op does not use are None.
+	relationOf := func(f func(r *abi.RelationDelta) starlark.Value) func(record) starlark.Value {
+		return attr(func(m *abi.Mutation) starlark.Value {
+			if m.Relation == nil {
+				return starlark.None
+			}
+			return f(m.Relation)
+		})
+	}
+	mutationKind.attrs = attrs{
+		"op":         attr(func(m *abi.Mutation) starlark.Value { return str(m.Op) }),
+		"entity_id":  attr(func(m *abi.Mutation) starlark.Value { return optional(m.EntityID) }),
+		"kind":       attr(func(m *abi.Mutation) starlark.Value { return optional(m.Kind) }),
+		"owner_role": attr(func(m *abi.Mutation) starlark.Value { return optional(m.OwnerRole) }),
+		"tag":        attr(func(m *abi.Mutation) starlark.Value { return optional(m.Tag) }),
+		"path":       attr(func(m *abi.Mutation) starlark.Value { return optional(m.Path) }),
+		"value":      attr(func(m *abi.Mutation) starlark.Value { return toStarlark(m.Value) }), // of create: the props
+		"delta":      attr(func(m *abi.Mutation) starlark.Value { return starlark.MakeInt64(m.AddDelta) }),
+		"lock_key":   attr(func(m *abi.Mutation) starlark.Value { return optional(m.LockKey) }),
+		"from_id":    relationOf(func(r *abi.RelationDelta) starlark.Value { return str(r.FromID) }),
+		"rel_type":   relationOf(func(r *abi.RelationDelta) starlark.Value { return str(r.RelType) }),
+		"to_id":      relationOf(func(r *abi.RelationDelta) starlark.Value { return str(r.ToID) }),
+		"meta":       relationOf(func(r *abi.RelationDelta) starlark.Value { return toDict(r.Meta) }),
+		"actor": attr(func(m *abi.Mutation) starlark.Value {
+			if m.Actor == nil {
+				return starlark.None
+			}
+			return wrapActor(m.Actor)
+		}),
+		"scheduled": attr(func(m *abi.Mutation) starlark.Value {
+			if m.Scheduled == nil {
+				return starlark.None
+			}
+			return record{schedKind, m.Scheduled}
+		}),
+	}
+	eventKind.attrs = attrs{
+		"event_id":   attr(func(e *abi.Event) starlark.Value { return optional(e.EventID) }),
+		"kind":       attr(func(e *abi.Event) starlark.Value { return str(e.Type) }),
+		"visibility": attr(func(e *abi.Event) starlark.Value { return stringList(e.Visibility) }),
+		"salience":   attr(func(e *abi.Event) starlark.Value { return starlark.MakeInt64(e.Salience) }),
+		"caused_by":  attr(func(e *abi.Event) starlark.Value { return stringList(e.CausedBy) }),
+		"payload":    attr(func(e *abi.Event) starlark.Value { return toDict(e.Payload) }),
 	}
 	viewKind.attrs = attrs{
 		"step":      attr(func(v *abi.StateSnapshot) starlark.Value { return u64(v.Step) }),

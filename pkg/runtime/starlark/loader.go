@@ -20,6 +20,7 @@ import (
 	"go.starlark.net/syntax"
 
 	"github.com/Zbot21/AGE/pkg/abi"
+	"github.com/Zbot21/AGE/pkg/conflict"
 	"github.com/Zbot21/AGE/pkg/engine"
 )
 
@@ -27,7 +28,7 @@ import (
 // interpreter in go.mod, and this adapter. It is stored in every save file, and
 // replay --verify refuses to run under a different one. Bump the adapter number
 // with any change to builtins, conversions, ordering or step budgets.
-const Version = "v0.0.0-20261221180255-43101ead1d42+age.2"
+const Version = "v0.0.0-20261221180255-43101ead1d42+age.3"
 
 const (
 	mainFile  = "cartridge.star"
@@ -136,7 +137,7 @@ func execute(files, config map[string]abi.Value, lib fs.FS) (*Runtime, error) {
 	l := &loader{files: files, lib: lib, modules: map[string]*loaded{}}
 	l.globals = starlark.StringDict{
 		"config": toDict(config),
-		"fx":     fxModule, "mut": mutModule, "evt": evtModule, "param": paramModule, "rng": rngModule,
+		"fx":     fxModule, "mut": mutModule, "evt": evtModule, "param": paramModule, "rng": rngModule, "resolve": resolveBuiltin,
 		"gate": gateModule, "lens": lensModule, "reject": reject, "action": actionBuiltin,
 		"verb": verbBuiltin, "hook": hookBuiltin,
 		"cartridge": starlark.NewBuiltin("cartridge", l.cartridge),
@@ -147,6 +148,13 @@ func execute(files, config map[string]abi.Value, lib fs.FS) (*Runtime, error) {
 	}
 	if l.rt == nil {
 		return nil, fmt.Errorf("starlark: %s does not call cartridge(...)", mainFile)
+	}
+	if fn, ok := strings.CutPrefix(l.rt.manifest.ConflictPolicy, conflict.ScriptPrefix); ok && l.rt.resolveConflicts == nil {
+		f, ok := l.modules[mainFile].globals[fn].(starlark.Callable)
+		if !ok {
+			return nil, fmt.Errorf("starlark: conflict_policy: %s defines no function %q", mainFile, fn)
+		}
+		l.rt.resolveConflicts = f
 	}
 	l.rt.freeze()
 	return l.rt, nil
@@ -350,18 +358,35 @@ func (l *loader) cartridge(t *starlark.Thread, b *starlark.Builtin, args starlar
 	r := &Runtime{maxSteps: defaultMaxSteps, initMaxSteps: defaultInitMaxSteps,
 		verbs: map[string]*verbDecl{}, hooks: map[string]starlark.Callable{}}
 	m := &r.manifest
-	var verbs, onStepEnd, hooks, init, migrate, arbitrate, validate, defaultAction starlark.Value
+	var verbs, onStepEnd, hooks, init, migrate, arbitrate, validate, defaultAction, policy starlark.Value
 	var resolvers, bots *starlark.Dict
 	if err := starlark.UnpackArgs(b.Name(), nil, kwargs, "name", &m.Name, "version", &m.Version, "check_gate", &r.checkGate,
 		"project_view", &r.projectView, "verbs?", &verbs, "on_step_end?", &onStepEnd, "hooks?", &hooks, "init?", &init,
 		"on_migrate?", &migrate, "arbitrate?", &arbitrate, "validate?", &validate, "resolvers?", &resolvers,
 		"bots?", &bots, "default_action?", &defaultAction,
 		"entity_kinds?", (*stringsV)(&m.EntityKinds), "replace_pending?", &m.ReplacePending,
+		"exec_mode?", &m.ExecMode, "conflict_policy?", &policy,
 		"max_steps?", &r.maxSteps, "init_max_steps?", &r.initMaxSteps); err != nil {
 		return nil, err
 	}
 	if r.maxSteps == 0 || r.initMaxSteps == 0 {
 		return nil, errors.New("cartridge: step budgets must be positive")
+	}
+
+	switch p := policy.(type) {
+	case nil, starlark.NoneType:
+	case starlark.String:
+		m.ConflictPolicy = string(p) // a script: name is looked up once the module has run
+	case starlark.Callable:
+		m.ConflictPolicy, r.resolveConflicts = conflict.ScriptPrefix+p.Name(), p
+	default:
+		return nil, fmt.Errorf("cartridge: conflict_policy: got %s, want string or function", p.Type())
+	}
+	if err := conflict.CheckPolicy(m.ConflictPolicy); err != nil {
+		return nil, fmt.Errorf("cartridge: %w", err)
+	}
+	if m.ExecMode != "" && m.ExecMode != abi.ExecSequential && m.ExecMode != abi.ExecSimultaneous {
+		return nil, fmt.Errorf("cartridge: unknown exec_mode %q", m.ExecMode)
 	}
 
 	vs, err := elements(verbs)

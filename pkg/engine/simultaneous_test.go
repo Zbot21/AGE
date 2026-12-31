@@ -271,7 +271,9 @@ func TestResolveConflicts(t *testing.T) {
 	m := newMelee("script:ration")
 	m.moves = map[string][]abi.Mutation{"a": {lock(add("pot", "n", -12), "pot")}, "c": {lock(add("pot", "n", -4), "pot")}}
 	m.resolve = ration
-	m.validate = func(w abi.WorldReadOnly, _ abi.DirtySet) (bool, string, error) { return num(w, "pot", "n") >= 0, "overdrawn", nil }
+	m.validate = func(w abi.WorldReadOnly, _ abi.DirtySet) (bool, string, error) {
+		return num(w, "pot", "n") >= 0, "overdrawn", nil
+	}
 	e := start(t, m.mock, four, Options{})
 	if got := round(t, e); got != "committed committed committed committed" {
 		t.Fatal(got)
@@ -383,7 +385,9 @@ func TestSimultaneousHooks(t *testing.T) {
 			}
 			return init(name, in)
 		}
-		m.validate = func(w abi.WorldReadOnly, _ abi.DirtySet) (bool, string, error) { return num(w, "pot", "n") >= 0, "overdrawn", nil }
+		m.validate = func(w abi.WorldReadOnly, _ abi.DirtySet) (bool, string, error) {
+			return num(w, "pot", "n") >= 0, "overdrawn", nil
+		}
 		return m, calls
 	}
 	m, calls := setup(3)

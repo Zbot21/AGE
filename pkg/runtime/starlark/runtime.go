@@ -29,13 +29,14 @@ type Runtime struct {
 
 	checkGate, projectView             starlark.Callable
 	arbitrate, validate, defaultAction starlark.Callable // nil when not declared
+	resolveConflicts                   starlark.Callable // likewise, or under a builtin policy
 }
 
 var _ abi.Runtime = (*Runtime)(nil)
 
 // freeze makes functions that no module global refers to immutable as well.
 func (r *Runtime) freeze() {
-	fs := []starlark.Callable{r.checkGate, r.projectView, r.arbitrate, r.validate, r.defaultAction}
+	fs := []starlark.Callable{r.checkGate, r.projectView, r.arbitrate, r.validate, r.defaultAction, r.resolveConflicts}
 	for _, d := range r.verbOrder {
 		fs = append(fs, d.run, d.canUse)
 	}
@@ -346,8 +347,23 @@ func (r *Runtime) DefaultAction(actorID, role string, w abi.WorldReadOnly) (*abi
 	return &out, nil
 }
 
-// ResolveConflicts arrives with a later milestone.
-
-func (r *Runtime) ResolveConflicts(abi.ConflictInput) (abi.ConflictOutput, error) {
-	return abi.ConflictOutput{}, errors.New("resolve_conflicts needs Milestone 5")
+// ResolveConflicts calls the function named by conflict_policy, which sees the
+// world as all batches saw it and answers with resolve(...).
+func (r *Runtime) ResolveConflicts(in abi.ConflictInput) (abi.ConflictOutput, error) {
+	if r.resolveConflicts == nil {
+		return abi.ConflictOutput{}, errors.New("the cartridge declares no function to resolve conflicts")
+	}
+	c := &callCtx{step: in.Step, time: in.Time, kind: in.StepKind}
+	c.ids, _ = in.World.(abi.IDAllocator)
+	v, err := call(r.resolveConflicts, r.maxSteps, &in.Seed, record{ctxKind, c}, record{worldKind, in.World},
+		newList(in.Batches, wrapBatch), newList(in.Conflicts, wrapConflict))
+	if err != nil {
+		return abi.ConflictOutput{}, err
+	}
+	rec, _ := v.(record)
+	out, ok := rec.raw.(*abi.ConflictOutput)
+	if !ok {
+		return abi.ConflictOutput{}, fmt.Errorf("%s returned %s, want resolve(...)", r.resolveConflicts.Name(), v.Type())
+	}
+	return *out, nil
 }
