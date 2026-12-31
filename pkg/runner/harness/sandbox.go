@@ -445,16 +445,15 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 					}
 				}
 			case <-peerTimer.C:
-				terminateGroup()
-				return s.buildActedResult(prep, stdoutBuf.String(), host.SeatPending, time.Since(t0)), nil
+				return finishAfterCommitted(host.SeatPending)
 			case <-ctx.Done():
+				st := host.SeatPending
 				if tc.CheckSeatStatus != nil {
-					if cur, err := tc.CheckSeatStatus(); err == nil && cur == host.SeatCommitted {
-						return finishAfterCommitted(cur)
+					if cur, err := tc.CheckSeatStatus(); err == nil {
+						st = cur
 					}
 				}
-				terminateGroup()
-				return s.buildActedResult(prep, stdoutBuf.String(), host.SeatPending, time.Since(t0)), nil
+				return finishAfterCommitted(st)
 			}
 		}
 	}

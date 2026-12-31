@@ -603,6 +603,59 @@ echo '{"model":"m","prompt_tokens":200,"completion_tokens":40,"notebook_update":
 		}
 	})
 
+	// 1b. Canceling ctx while seat is SeatPending must still grant postSubmitGrace
+	// so the subprocess can flush usage & notebook instead of being killed immediately!
+	t.Run("cancel_while_pending_preserves_usage_and_notes", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "cancel_pending_harness.sh")
+		script := `#!/bin/sh
+sleep 0.25
+echo '{"model":"m","prompt_tokens":150,"completion_tokens":30,"notebook_update":"survived-cancel-while-pending"}'
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		sb := &harness.Sandbox{
+			KillGrace:       150 * time.Millisecond,
+			WaitDelay:       200 * time.Millisecond,
+			PollInterval:    20 * time.Millisecond,
+			PostSubmitGrace: 1 * time.Second,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		tc := &runner.TurnContext{
+			ActorID:       "p1",
+			Role:          "player",
+			RequestID:     "p1-s0",
+			MCPURL:        "http://127.0.0.1:1",
+			BearerToken:   "tok",
+			TurnTimeout:   2 * time.Second,
+			ActionTimeout: 2 * time.Second,
+			CheckSeatStatus: func() (host.SeatStatus, error) {
+				if time.Since(start) < 40*time.Millisecond {
+					return host.SeatMissing, nil
+				}
+				return host.SeatPending, nil
+			},
+		}
+		res, err := sb.Run(ctx, tc, func(prep *harness.SeatPrep) (harness.Invocation, error) {
+			return harness.Invocation{Command: scriptPath}, nil
+		})
+		if err != nil || res.Outcome != runner.OutcomeActed {
+			t.Fatalf("expected OutcomeActed on cancel-while-pending, got res=%+v err=%v", res, err)
+		}
+		if len(res.Calls) != 1 || !res.Calls[0].UsageKnown || res.Calls[0].PromptTokens != 150 || res.Calls[0].CompletionTokens != 30 {
+			t.Errorf("usage lost when run stopped while pending: %+v", res.Calls)
+		}
+		if res.NotebookUpdate == nil || *res.NotebookUpdate != "survived-cancel-while-pending" {
+			t.Errorf("notebook lost when run stopped while pending: %v", res.NotebookUpdate)
+		}
+	})
+
 	// 2. End-to-end simultaneous match with max_concurrent: 1 and two harness seats
 	// where the second seat takes 500ms: proves p1 releases the slot on SeatPending
 	// so p2 runs right away and BOTH seats preserve their usage and notebooks!

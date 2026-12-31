@@ -978,7 +978,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 		}
 
 		// Execute one turn with retry policy.
-		resolvedStep := o.executeSeatTurn(ctx, rs, token, mcpClient, rules, st.Step, st.PromptStep, newEvents)
+		resolvedStep := o.executeSeatTurn(ctx, rs, token, mcpClient, rules, st.Step, st.PromptStep, newEvents, &lastChronicleSeq)
 		if resolvedStep > 0 {
 			lastOwnStep = resolvedStep
 		}
@@ -1003,6 +1003,7 @@ func (o *Orchestrator) executeSeatTurn(
 	basisStep uint64,
 	promptStep uint64,
 	newEvents []store.ActorEvent,
+	lastChronicleSeq *uint64,
 ) (ownResolvedStep uint64) {
 	maxRetries := o.cfg.OnFailure.MaxRetries()
 	prevError := ""
@@ -1043,13 +1044,21 @@ func (o *Orchestrator) executeSeatTurn(
 		if snap.Status == abi.GateEnded {
 			return 0
 		}
-		// Refresh basisStep if a TimeDelta==0 step occurred without settling us.
+		// Refresh basisStep if a step occurred between wake and ReadState
+		// (e.g. another player spoke in Mafia open_floor), and drain any newly
+		// arrived chronicle events so none are missed on this turn or after resume.
 		if snap.Step > basisStep {
 			curStatus, err = o.host.SeatStatusForStep(rs.actorID, basisStep)
 			if err != nil || curStatus != host.SeatMissing {
 				return 0
 			}
 			basisStep = snap.Step
+		}
+		if lastChronicleSeq != nil {
+			if moreEvs, nextSeq, cerr := drainChronicle(ctx, mcpClient, *lastChronicleSeq); cerr == nil && len(moreEvs) > 0 {
+				newEvents = append(newEvents, moreEvs...)
+				*lastChronicleSeq = nextSeq
+			}
 		}
 
 		stateText, truncated := TruncateState(rawState, o.cfg.Prompt.MaxStateBytes)

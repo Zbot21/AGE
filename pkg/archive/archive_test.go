@@ -447,14 +447,10 @@ func TestRunnerTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`CREATE TABLE runner_telemetry (id INTEGER PRIMARY KEY, step INTEGER, request_id TEXT, actor_id TEXT, runner_kind TEXT,
-			requested_model TEXT, responding_model TEXT, prompt_tokens INTEGER, cached_tokens INTEGER, cache_write_tokens INTEGER,
-			completion_tokens INTEGER, latency_ms INTEGER, attempt INTEGER, estimated_cost_microusd INTEGER, error_kind TEXT, created_at TEXT);
-		CREATE TABLE runner_seats (from_step INTEGER, actor_id TEXT, runner_kind TEXT, requested_model TEXT, params_json TEXT, memory_mode TEXT, prompt_version TEXT);
-		INSERT INTO runner_seats VALUES (0, 'p1', 'api', 'm1', '{}', '', '');
-		INSERT INTO runner_telemetry VALUES (1, 1, 'a', 'p1', 'api', 'm1', 'm1', 100, 50, 10, 5, 900, 0, 70, NULL, ''),
-			(2, 1, 'a', 'p1', 'api', 'm1', 'm1', 100, 50, 10, 5, 900, 1, 30, NULL, ''), (3, 1, 'a', 'p2', 'api', 'm2', 'm2', 1, 0, 0, 1, 1, 0, 5, NULL, ''),
-			(4, 1, 'a', 'p2', 'api', 'm2', 'm2', 1, 0, 0, 1, 1, 0, NULL, NULL, '')`)
+	_, err = db.Exec(`INSERT INTO runner_seats VALUES (0, 'p1', 'api', 'm1', '{}', '', '');
+		INSERT INTO runner_telemetry VALUES (1, 1, 'a', 'p1', 'api', 'm1', 'm1', 100, 50, 10, 5, 900, 0, 70, '', ''),
+			(2, 1, 'a', 'p1', 'api', 'm1', 'm1', 100, 50, 10, 5, 900, 1, 30, '', ''), (3, 1, 'a', 'p2', 'api', 'm2', 'm2', 1, 0, 0, 1, 1, 0, 5, '', ''),
+			(4, 1, 'a', 'p2', 'api', 'm2', 'm2', 1, 0, 0, 1, 1, 0, NULL, '', '')`)
 	if err = errors.Join(err, db.Close()); err != nil {
 		t.Fatal(err)
 	}
