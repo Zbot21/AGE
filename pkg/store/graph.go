@@ -48,6 +48,12 @@ func NewWorldGraph() *WorldGraph {
 // Engine returns a copy of the hashed engine counters.
 func (g *WorldGraph) Engine() abi.EngineState { return g.engine.Clone() }
 
+// PromptStep is Engine().PromptSteps[actorID], without the copy.
+func (g *WorldGraph) PromptStep(actorID string) (step uint64, ok bool) {
+	step, ok = g.engine.PromptSteps[actorID]
+	return step, ok
+}
+
 // EntityCount reports the number of live entities.
 func (g *WorldGraph) EntityCount() int { return len(g.entities) }
 

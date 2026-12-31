@@ -182,10 +182,10 @@ func (h *Host) Run(ctx context.Context) (engine.StepReport, error) {
 func (h *Host) run(ctx context.Context) (engine.StepReport, error) {
 	waited := ""
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := h.tellRoster(); err != nil {
 			return engine.StepReport{}, err
 		}
-		if err := h.tellRoster(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return engine.StepReport{}, err
 		}
 		rep, err := h.e.Step()
@@ -280,7 +280,7 @@ func (h *Host) Authenticate(next http.Handler) http.Handler {
 			WriteJSON(w, known.HTTPStatus, known)
 			return
 		}
-		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), actorKey{}, who.actor))
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), actorKey{}, who))
 		defer cancel()
 		defer context.AfterFunc(who.ctx, func() { time.AfterFunc(farewell, cancel) })()
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -289,8 +289,10 @@ func (h *Host) Authenticate(next http.Handler) http.Handler {
 
 // ActorOf returns the actor Authenticate found.
 func ActorOf(ctx context.Context) string {
-	id, _ := ctx.Value(actorKey{}).(string)
-	return id
+	if who, ok := ctx.Value(actorKey{}).(*remote); ok {
+		return who.actor
+	}
+	return ""
 }
 
 // Actors lists the remote actors, sorted.
@@ -405,7 +407,7 @@ type Action struct {
 // timeout. A retry with the same request_id submits nothing: it gets the
 // original outcome, or goes on waiting for it.
 func (h *Host) Act(ctx context.Context, actorID string, a Action) (*Answer, error) {
-	r, err := h.remote(actorID)
+	r, err := h.asking(ctx, actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +477,7 @@ const (
 // actor stay unmentioned. Without since it returns at once. A run that stopped
 // before its end refuses, so that nobody keeps asking.
 func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer, error) {
-	r, err := h.remote(actorID)
+	r, err := h.asking(ctx, actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -529,8 +531,8 @@ func (h *Host) Wait(ctx context.Context, actorID string, since *uint64) (*Answer
 
 // Control submits a privileged control input for a DM and runs the step it
 // triggers. A repeated control_id gets the original outcome.
-func (h *Host) Control(actorID string, c abi.ControlInput) (*Answer, error) {
-	r, err := h.remote(actorID)
+func (h *Host) Control(ctx context.Context, actorID string, c abi.ControlInput) (*Answer, error) {
+	r, err := h.asking(ctx, actorID)
 	if err != nil {
 		return nil, err
 	}

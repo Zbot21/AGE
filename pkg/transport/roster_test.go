@@ -167,8 +167,18 @@ func TestSpawnedAndRetired(t *testing.T) {
 		t.Errorf("a cook has the tools %v", tools)
 	}
 
-	// Retired and spawned in one step, an actor never leaves.
+	// Retired and spawned in one step, an actor stays, but what it wanted is off.
+	go func() {
+		working <- (&playtest.HTTP{T: t, URL: r.httpURL, Token: second.Token}).Act("w2", r.e.Last().Step, "work", nil)
+	}()
+	eventually(t, "ann's second action is pending", func() bool {
+		res, ok, _ := r.e.Lookup("ann", "w2")
+		return ok && res.Status == store.StatusPending
+	})
 	do("swap", args{"who": "ann", "role": "clerk"})
+	if got := <-working; got.Code != "actor_retired" {
+		t.Errorf("the action from before got %s", got.Raw)
+	}
 	if status(second.Token) != 200 {
 		t.Error("an actor lost its access in a step that let it in again")
 	}

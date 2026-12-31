@@ -292,7 +292,7 @@ func TestCrashIsKnownToAll(t *testing.T) {
 		"an action": func(r *rig) { r.http("a").Act("1", 0, "nod", nil) },
 		"a control": func(r *rig) {
 			r.http("ref").Post("/v1/controls", args{"kind": "advance"})
-			r.h.Control("ref", abi.ControlInput{Kind: "advance"})
+			r.h.Control(t.Context(), "ref", abi.ControlInput{Kind: "advance"})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -321,7 +321,7 @@ func TestNotRemote(t *testing.T) {
 	r := serve(t, setup{cart: duel(t), actors: trainers, bots: map[string]string{"p2": "greedy", "ref": ""}})
 	_, act := r.h.Act(t.Context(), "p2", host.Action{RequestID: "a", Verb: "use_move"})
 	_, wait := r.h.Wait(t.Context(), "p2", nil)
-	_, control := r.h.Control("ref", abi.ControlInput{Kind: "advance"})
+	_, control := r.h.Control(t.Context(), "ref", abi.ControlInput{Kind: "advance"})
 	for what, err := range map[string]error{"act": act, "wait": wait, "control": control} {
 		if known, ok := err.(*host.Error); !ok || known.Code != "unknown_actor" {
 			t.Errorf("%s: %v", what, err)

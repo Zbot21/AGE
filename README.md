@@ -78,7 +78,9 @@ The rules may create actors while the run goes on. With `--mcp-http` or `--http`
 actor gets a token of its own, printed on standard error, unless somebody plays it
 already. It counts as connected (`world.connected_actors()`) once its client first comes.
 An actor that the rules retire loses its access at that step: its token stops working and
-its open calls and streams end. If it is created again it gets another token. Programs
+its open calls and streams end. If it is created again in a later step it gets another
+token; retired and created again within one step, which is how rules change a role, it
+keeps the one it has. Programs
 that embed `pkg/transport/host` receive the tokens through `Options.OnToken`.
 
 Every verb of the actor's role is an MCP tool, and the list stays the same from turn to
@@ -156,6 +158,7 @@ drops everybody in the conflict. A function of the cartridge can instead accept 
 each batch and add changes and events of its own, for instance to share what is left:
 see `ration` in `cartridges/scarred_world`. If the merged world fails `validate`, actions
 are left out one by one, the lowest in the order first, and the rest is resolved again.
+One bad action high in the order can therefore cost everybody below it their turn.
 Whoever is dropped is told `action_conflict` or `invariant_violation`. Paths are compared
 as they are written: `stock` and `stock.ore` are two different properties.
 

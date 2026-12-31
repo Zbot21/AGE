@@ -384,7 +384,7 @@ func (e *Engine) scriptReject(req *abi.ActionRequest, err error) (*input, *Resul
 // promptStep is the step at which the engine began awaiting the actor with this
 // set of verbs. An actor not recorded with these verbs began being awaited now.
 func (e *Engine) promptStep(actor string, allowed []string) uint64 {
-	if p, ok := e.graph.Engine().PromptSteps[actor]; ok && slices.Equal(e.promptVerbs[actor], sortedSet(allowed)) {
+	if p, ok := e.graph.PromptStep(actor); ok && slices.Equal(e.promptVerbs[actor], sortedSet(allowed)) {
 		return p
 	}
 	return e.row.Step

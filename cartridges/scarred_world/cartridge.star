@@ -164,13 +164,10 @@ def validate(world, dirty):
             return "%s has %d ore" % (id, e.get("ore"))
 
 def project_view(ctx, world):
-    """Everything is in the open, except how much ore another polity has."""
+    """Everything is in the open, except what others choose."""
     seen = []
-    for kind in ("world", "region", "deposit", "ruin"):
+    for kind in ("world", "region", "deposit", "ruin", "polity"):
         seen += world.entities_by_kind(kind)
-    for p in world.entities_by_kind("polity"):
-        mine = p.id == polity_id(ctx.actor_id)
-        seen.append(p if mine else lens.entity(p.id, "polity", {"size": p.get("size")}))
     links = []
     for e in seen:
         links += [r for t in ("borders", "lies_in", "settled") for r in world.out_edges(e.id, t)]

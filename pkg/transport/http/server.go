@@ -122,7 +122,7 @@ func (a api) action(w http.ResponseWriter, r *http.Request) {
 func (a api) control(w http.ResponseWriter, r *http.Request) {
 	actor := host.ActorOf(r.Context())
 	if a.h.Role(actor) != host.RoleDM { // whatever the body says
-		_, err := a.h.Control(actor, abi.ControlInput{})
+		_, err := a.h.Control(r.Context(), actor, abi.ControlInput{})
 		fail(w, err)
 		return
 	}
@@ -134,7 +134,7 @@ func (a api) control(w http.ResponseWriter, r *http.Request) {
 	if !body(w, r, &in) {
 		return
 	}
-	out, err := a.h.Control(actor, abi.ControlInput{ControlID: in.ControlID, Kind: in.Kind, Payload: in.Payload})
+	out, err := a.h.Control(r.Context(), actor, abi.ControlInput{ControlID: in.ControlID, Kind: in.Kind, Payload: in.Payload})
 	send(w, out, err)
 }
 

@@ -65,7 +65,9 @@ func (h *Host) admit(r *remote) {
 
 // roster lets in whom a step has spawned and shuts out whom it has retired. It is
 // called by the engine, as WatchActors describes, so that the change is complete
-// before anybody can see the step. Run does the rest.
+// before anybody can see the step. Run does the rest. An actor that is retired and
+// spawned again within one step has only changed, as that is how the rules give it
+// another role: it stays.
 func (h *Host) roster(actors []abi.ActorRecord) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -74,15 +76,17 @@ func (h *Host) roster(actors []abi.ActorRecord) {
 	}
 	for _, a := range actors {
 		r := h.remotes[a.ActorID]
-		_, here := h.opts.Bots[a.ActorID]
-		switch {
-		case r != nil && !a.Active:
+		if r != nil && !a.Active {
 			delete(h.remotes, a.ActorID)
 			if h.tokens[r.sum] == r {
 				delete(h.tokens, r.sum)
 			}
 			close(r.lost)
 			h.retired = append(h.retired, r)
+			r = nil
+		}
+		_, here := h.opts.Bots[a.ActorID]
+		switch {
 		case r != nil || here || !a.Active:
 		case h.stdio[a.ActorID].ActorID != "": // its client never left
 			r = h.newRemote(h.stdio[a.ActorID])
@@ -170,6 +174,27 @@ func (h *Host) Gone(actorID string) (<-chan struct{}, error) {
 		return nil, err
 	}
 	return r.ctx.Done(), nil
+}
+
+// asking is remote for a request: one that came in with a token acts only for the
+// actor as it was then, however long it took to arrive in full.
+func (h *Host) asking(ctx context.Context, actorID string) (*remote, error) {
+	r, err := h.remote(actorID)
+	if who, ok := ctx.Value(actorKey{}).(*remote); err == nil && ok && who != r {
+		err = noAccess()
+	}
+	return r, err
+}
+
+// Revoked reports whether the actor whose token came with a request has lost its
+// access since.
+func (h *Host) Revoked(ctx context.Context) bool {
+	who, ok := ctx.Value(actorKey{}).(*remote)
+	if !ok {
+		return false
+	}
+	r, _ := h.remote(who.actor)
+	return who != r
 }
 
 func (r *remote) gone() bool { return r.ctx.Err() != nil && r.h.ctx.Err() == nil }

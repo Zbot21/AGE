@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -289,6 +290,26 @@ func (r *run) arbitrate(chosen []*input) ([]*input, error) {
 	return ordered, nil
 }
 
+// retired returns the actors that this step has retired, also those that it has
+// spawned again since.
+func (r *run) retired() map[string]bool {
+	var out map[string]bool
+	if len(r.ov.DirtyActors()) == 0 {
+		return out
+	}
+	for i := range r.audit {
+		for _, m := range r.audit[i].Mutations {
+			if m.Op == "retire_actor" {
+				if out == nil {
+					out = map[string]bool{}
+				}
+				out[m.Actor.ActorID] = true
+			}
+		}
+	}
+	return out
+}
+
 func (r *run) settle(in *input, status, code, msg string) {
 	r.settled = append(r.settled, settlement{in, Result{Status: status, Code: code, Message: msg, Step: r.next}})
 }
@@ -546,12 +567,10 @@ func (r *run) commit() error {
 	}
 	// What a retired actor still wanted can never run, and must not stand in the
 	// way of whoever plays the actor if it is spawned again.
-	for _, id := range r.ov.DirtyActors() {
+	for _, id := range slices.Sorted(maps.Keys(r.retired())) {
 		if in := e.pendingBy[id]; in != nil && !settled[in] {
-			if a, ok := r.ov.GetActor(id); !ok || !a.Active {
-				r.settle(in, store.StatusDropped, "actor_retired", "the actor was retired before its action could run")
-				settled[in] = true
-			}
+			r.settle(in, store.StatusDropped, "actor_retired", "the actor was retired before its action could run")
+			settled[in] = true
 		}
 	}
 	var pending []*input

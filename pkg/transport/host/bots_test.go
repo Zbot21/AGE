@@ -118,8 +118,9 @@ func TestManyBots(t *testing.T) {
 		}
 		return took
 	}
-	// Eight times the bots would take 512 times as long if the work were cubic,
-	// and 64 times if it were quadratic. The best of three keeps noise out.
+	// Eight times the bots would take 512 times as long if the work were cubic. What
+	// is left of the quadratic part is the gate itself, which is asked after each
+	// action and lists everybody it waits for. The best of three keeps noise out.
 	best := func(bots int) time.Duration {
 		d := run(bots)
 		for range 2 {
@@ -129,7 +130,7 @@ func TestManyBots(t *testing.T) {
 	}
 	small, large := best(500), best(4000)
 	t.Logf("500 bots: %v, 4000 bots: %v", small, large)
-	if large > 100*small {
+	if large > 50*small {
 		t.Errorf("500 bots took %v and 4000 bots %v", small, large)
 	}
 }

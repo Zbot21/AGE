@@ -142,8 +142,6 @@ func TestRiseFallAndSuccession(t *testing.T) {
 	}
 	if v := brin.State(); entity(v, "polity_asher")["size"].Int64 != 2 || entity(v, "polity_brin")["ore"].Int64 != 10 {
 		t.Errorf("brin sees %+v", v.Entities)
-	} else if _, leaked := entity(v, "polity_asher")["ore"]; leaked {
-		t.Error("brin sees asher's ore")
 	}
 	if got := entity(asher.State(), "polity_asher")["ore"].Int64; got != 5 {
 		t.Errorf("asher has %d ore after growing, want 5", got)

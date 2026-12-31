@@ -59,6 +59,7 @@ type seat struct {
 	actor    string
 	srv      *sdk.Server
 	gone     <-chan struct{} // closed when the actor loses its access
+	stdio    bool            // the client stays when the actor is retired
 	channels bool            // the cartridge has channels to read
 
 	mu   sync.Mutex
@@ -119,7 +120,7 @@ var private = sdk.Cacheable{CacheScope: "private"}
 func (s *Server) Handler() http.Handler {
 	return s.h.Authenticate(sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
 		t, err := s.seat(host.ActorOf(r.Context()))
-		if err != nil {
+		if err != nil || s.h.Revoked(r.Context()) {
 			return nil
 		}
 		return t.srv
@@ -133,6 +134,7 @@ func (s *Server) ServeStdio(ctx context.Context, actorID string, in io.ReadClose
 	if err != nil {
 		return fmt.Errorf("mcp: actor %q: %w", actorID, err)
 	}
+	t.stdio = true
 	err = t.srv.Run(ctx, &sdk.IOTransport{Reader: in, Writer: out})
 	if errors.Is(err, io.EOF) || ctx.Err() != nil {
 		return nil
@@ -379,6 +381,11 @@ func (t *seat) resources(rules bool) {
 // before they are listed or called.
 func (t *seat) intercept(next sdk.MethodHandler) sdk.MethodHandler {
 	return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+		if !t.stdio {
+			if now, err := t.s.h.Gone(t.actor); err != nil || now != t.gone { // the seat is another's
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "the actor no longer has access"}
+			}
+		}
 		switch method {
 		case "resources/read":
 			if r, ok := req.(*sdk.ReadResourceRequest); ok {

@@ -355,6 +355,35 @@ func TestSimultaneousRollback(t *testing.T) {
 	}
 }
 
+// The limit on events that fire in the step that scheduled them is for one attempt,
+// not for all of them together.
+func TestSimultaneousRollbackOfSameStepEvents(t *testing.T) {
+	m := newMelee("")
+	m.manifest.OnStepEnd = []abi.HookSpec{{Name: "end"}}
+	m.moves = map[string][]abi.Mutation{"a": {add("pot", "n", -4)}, "b": {add("pot", "n", -4)}, "c": {add("pot", "n", -4)}, "d": {add("pot", "n", -4)}}
+	start0 := m.hook
+	m.hook = func(name string, in abi.ExecInput) (abi.ExecOutput, error) {
+		switch name {
+		case "end":
+			var ms []abi.Mutation
+			for range 600 {
+				ms = append(ms, schedule("", in.Time, "boom"))
+			}
+			return out(ms...)
+		case "boom":
+			return out(add("x", "booms", 1))
+		}
+		return start0(name, in)
+	}
+	m.validate = func(w abi.WorldReadOnly, _ abi.DirtySet) (bool, string, error) {
+		return num(w, "pot", "n") >= 0 || num(w, "x", "booms") == 0, "the pot is overdrawn", nil // noticed only at the end
+	}
+	e := start(t, m.mock, four, Options{})
+	if got := round(t, e); got != "committed committed invariant_violation invariant_violation" || num(peek(e), "x", "booms") != 600 {
+		t.Errorf("%s, %d events fired", got, num(peek(e), "x", "booms"))
+	}
+}
+
 // Batches that are fine alone may not fit together although nothing conflicts:
 // the one that does not go in on top of the others is dropped.
 func TestSimultaneousMisfit(t *testing.T) {
