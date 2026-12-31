@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -153,6 +154,9 @@ func TestUsageErrors(t *testing.T) {
 		{runArgs("--seed", "-1", "--actor", "p1:player=cli"), "invalid value"},
 		{runArgs("--seed", "1", "--flush-every", "0", "--actor", "p1:player=cli"), "at least 1"},
 		{runArgs("--seed", "1", "--audit-mode", "gzip", "--actor", "p1:player=cli"), "zstd, full or off"},
+		{runArgs("--seed", "1", "--actor", "p1:player=cli", "--config", "x", "--config-json", "{}"), "exclude each other"},
+		{runArgs("--seed", "1", "--actor", "p1:player=cli", "--config-json", `{"n": 1.5}`), "float"},
+		{runArgs("--seed", "1", "--actor", "p1:player=cli", "--config-json", `[1]`), "JSON object"},
 		{runArgs("more", "--seed", "1", "--actor", "p1:player=cli"), "exactly one"},
 		{[]string{"replay", "x.db"}, "needs --verify"},
 		{[]string{"fork", "x.db", "--out", "y"}, "needs --step and --out"},
@@ -386,5 +390,46 @@ cartridge(name = "shout", version = "1", check_gate = g, project_view = v, init 
 	wantText(t, out, `text="hi loud=true said=no"`)
 	if strings.ContainsRune(out, '\x1b') {
 		t.Error("an escape reached the terminal")
+	}
+}
+
+// TestConfig gives a cartridge its options in both ways, and finds them in the
+// save file again.
+func TestConfig(t *testing.T) {
+	const options = `{"max_rounds": 2, "enable_framer": true, "detective_sanity": "insane", "fixed_roles":
+		{"p1": "mafia", "p2": "framer", "p3": "doctor", "p4": "detective", "p5": "villager", "p6": "villager", "p7": "villager"}}`
+	dir := t.TempDir()
+	file, db := filepath.Join(dir, "options.json"), filepath.Join(dir, "a.db")
+	if err := os.WriteFile(file, []byte(options), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "../../cartridges/mafia", "--seed", "3"}
+	for i := range 7 {
+		args = append(args, "--actor", fmt.Sprintf("p%d:player=bot:heuristic", i+1))
+	}
+	out := age(t, 0, "", append(args, "--db", db, "--config", file)...)
+	if same := age(t, 0, "", append(args, "--memory-only", "--config-json", options)...); hashes(same) != hashes(out) {
+		t.Errorf("from a file:\n%s\nfrom the command line:\n%s", out, same)
+	}
+	if other := age(t, 0, "", append(args, "--memory-only")...); hashes(other) == hashes(out) {
+		t.Error("the options change nothing")
+	}
+	wantText(t, age(t, 0, "", "replay", "--verify", db), "every state_hash and events_hash matches")
+	stored(t, db, func(b *store.SQLite) {
+		versions, err := b.Versions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := starlark.Config(versions[0].Bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got["max_rounds"].Int64 != 2 || !got["enable_framer"].Bool || got["fixed_roles"].Map["p2"].String != "framer" {
+			t.Errorf("the save file has the options %v", got)
+		}
+	})
+	wantText(t, age(t, 1, "", append(args, "--db", db+"2", "--config-json", `{"max_round": 2}`)...), "unknown config max_round")
+	if _, err := os.Stat(db + "2"); err == nil {
+		t.Error("a run that could not start left a save file")
 	}
 }

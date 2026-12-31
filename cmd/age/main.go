@@ -3,6 +3,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +26,7 @@ const usage = `age runs deterministic simulations from cartridges.
 
   age run <cartridge_dir> --seed N [--db path | --memory-only] [--flush-every N]
           [--checkpoint-every N] [--audit-mode zstd|full|off]
+          [--config <path.json> | --config-json <json>]
           --actor <id>:<role>=<driver> ... [network flags]
   age resume <db> [--cartridge <dir>] [--actor <id>:<role>=<driver> ...]
           [--flush-every N] [--checkpoint-every N] [--audit-mode zstd|full|off]
@@ -61,6 +63,10 @@ that --record-views kept, --reconstruct-views with the views rebuilt from the ru
 and --strict-verify fails if a kept view contradicts its own hash. story diff compares
 a run with a fork of it. Both keep an index in <db>.ageidx, which may be deleted;
 story, inspect, fork and replay never change a save file.
+
+--config and --config-json give the cartridge its options, as a JSON object
+without fractions. They are saved with the run; what they may say is up to the
+cartridge.
 
 run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
 resume seats every actor as before, except those named by --actor. Tokens are not
@@ -169,6 +175,18 @@ func (s *seatsFlag) Set(v string) error {
 	return err
 }
 
+// parseConfig reads the options of a cartridge: one JSON object of abi values.
+func parseConfig(text []byte) (map[string]abi.Value, error) {
+	var v abi.Value
+	if err := json.Unmarshal(text, &v); err != nil {
+		return nil, err
+	}
+	if v.Kind != abi.ValMap {
+		return nil, errors.New("want a JSON object")
+	}
+	return v.Map, nil
+}
+
 func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	seed := fs.Uint64("seed", 0, "")
@@ -177,6 +195,8 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	flush := fs.Int("flush-every", 1, "")
 	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
 	audit := fs.String("audit-mode", string(store.AuditZstd), "")
+	configPath := fs.String("config", "", "")
+	configJSON := fs.String("config-json", "", "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
 	net := networkFlags(fs)
@@ -195,11 +215,25 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		return usagef("--flush-every must be at least 1")
 	case !store.AuditMode(*audit).Valid():
 		return usagef("--audit-mode must be zstd, full or off")
+	case given(fs, "config") && given(fs, "config-json"):
+		return usagef("--config and --config-json exclude each other")
 	}
 	if err := net.check(seats); err != nil {
 		return err
 	}
-	cart, err := starlark.LoadDir(dir, nil)
+	var config map[string]abi.Value
+	if given(fs, "config") || given(fs, "config-json") {
+		text := []byte(*configJSON)
+		if given(fs, "config") {
+			if text, err = os.ReadFile(*configPath); err != nil {
+				return err
+			}
+		}
+		if config, err = parseConfig(text); err != nil {
+			return usagef("the config of the cartridge: %v", err)
+		}
+	}
+	cart, err := starlark.LoadDir(dir, config)
 	if err != nil {
 		return err
 	}
