@@ -89,12 +89,14 @@ type Host struct {
 	ended   chan struct{} // closed when Run finds that the run has ended
 	endOnce sync.Once
 
+	stdio   map[string]Remote // whose client comes back with the actor; fixed by New
+	logging sync.Mutex        // held while the engine logs who attaches and leaves
+
 	// The engine changes these while it holds its own lock, so nobody may call it
 	// with this one held.
 	mu      sync.Mutex
 	tokens  map[[sha256.Size]byte]*remote // by hash of the token
 	remotes map[string]*remote            // who may act now
-	stdio   map[string]Remote             // whose client comes back with the actor
 	spawned []Credential                  // for OnToken
 	retired []*remote                     // to be logged as disconnected
 }
@@ -271,8 +273,7 @@ func (h *Host) Authenticate(next http.Handler) http.Handler {
 		who := h.tokens[sha256.Sum256([]byte(strings.TrimSpace(token)))]
 		h.mu.Unlock()
 		if !strings.EqualFold(scheme, "Bearer") || who == nil {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			WriteJSON(w, http.StatusUnauthorized, refuse(0, "unauthorized", "a valid bearer token is required"))
+			unauthorized(w)
 			return
 		}
 		if err := h.attach(who); err != nil {
@@ -280,11 +281,20 @@ func (h *Host) Authenticate(next http.Handler) http.Handler {
 			WriteJSON(w, known.HTTPStatus, known)
 			return
 		}
+		if now, _ := h.remote(who.actor); now != who { // retired since
+			unauthorized(w)
+			return
+		}
 		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), actorKey{}, who))
 		defer cancel()
 		defer context.AfterFunc(who.ctx, func() { time.AfterFunc(farewell, cancel) })()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	WriteJSON(w, http.StatusUnauthorized, refuse(0, "unauthorized", "a valid bearer token is required"))
 }
 
 // ActorOf returns the actor Authenticate found.
@@ -560,8 +570,8 @@ func (h *Host) Control(ctx context.Context, actorID string, c abi.ControlInput) 
 
 // State returns the actor's view. Its canonical JSON is what json.Marshal makes
 // of it, and what observed_view_hash and actor_views refer to.
-func (h *Host) State(actorID string) (abi.StateSnapshot, error) {
-	if _, err := h.remote(actorID); err != nil {
+func (h *Host) State(ctx context.Context, actorID string) (abi.StateSnapshot, error) {
+	if _, err := h.asking(ctx, actorID); err != nil {
 		return abi.StateSnapshot{}, err
 	}
 	v, err := h.e.View(actorID)

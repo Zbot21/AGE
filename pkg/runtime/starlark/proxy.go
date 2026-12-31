@@ -237,6 +237,7 @@ func init() {
 		"events": attr(func(b *abi.CandidateBatch) starlark.Value {
 			return newList(b.Events, func(e *abi.Event) starlark.Value { return record{eventKind, e} })
 		}),
+		// Always empty here: only a Runtime other than this one can fill it.
 		"meta": attr(func(b *abi.CandidateBatch) starlark.Value { return toDict(b.Meta) }),
 	}
 	conflictKind.attrs = attrs{

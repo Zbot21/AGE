@@ -306,7 +306,7 @@ func TestRetiredOverStdio(t *testing.T) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	go m.ServeStdio(ctx, "ann", inR, outW)
-	ann := playtest.Connect(t, &sdk.IOTransport{Reader: outR, Writer: inW}, false)
+	ann := playtest.Connect(t, &sdk.IOTransport{Reader: outR, Writer: inW}, true)
 	order := func(id, verb string, a obj) {
 		t.Helper()
 		a["who"] = abi.Str("ann")
@@ -322,7 +322,13 @@ func TestRetiredOverStdio(t *testing.T) {
 	if got := ann.Call("wait_for_turn", args{"since_step": 0}); got.Error != "unknown_actor" {
 		t.Errorf("a retired actor got %s", got.Raw)
 	}
+	playtest.Quiet(ann.Changes)
 	order("2", "hire", obj{"role": abi.Str("cook")})
+	select { // its new tools, although it asks for nothing
+	case <-ann.Changes:
+	case <-time.After(5 * time.Second):
+		t.Error("the client did not hear that its actor has other tools now")
+	}
 	ann.State()
 	if got := ann.Act("q", e.Last().Step, "quit", nil); got.Status != "committed" {
 		t.Errorf("after coming back: %s", got.Raw)

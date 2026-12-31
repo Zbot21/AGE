@@ -146,9 +146,10 @@ cartridges you trust.
 
 In a step of `exec_mode="simultaneous"` (an argument of `cartridge`, and of a single
 `gate.run`) every verb sees the world as it was before anybody acted. What they return is
-then merged. `mut.add` always adds up. Actions are in conflict when they
+then merged. Several `mut.add` to one property add up. Actions are in conflict when they
 
-- write the same property, tag, owner, relation, actor or scheduled event (`write_write`),
+- write the same property, tag, owner, relation, actor or scheduled event (`write_write`);
+  `stats` and `stats.hp` overlap, and `mut.add` conflicts with a set or delete,
 - change what another deletes or unlinks (`delete_modify`), or
 - name the same `lock_key`, which every `mut.*` takes (`lock_contention`).
 
@@ -159,8 +160,7 @@ each batch and add changes and events of its own, for instance to share what is 
 see `ration` in `cartridges/scarred_world`. If the merged world fails `validate`, actions
 are left out one by one, the lowest in the order first, and the rest is resolved again.
 One bad action high in the order can therefore cost everybody below it their turn.
-Whoever is dropped is told `action_conflict` or `invariant_violation`. Paths are compared
-as they are written: `stock` and `stock.ore` are two different properties.
+Whoever is dropped is told `action_conflict` or `invariant_violation`.
 
 ## Channels and conversations
 

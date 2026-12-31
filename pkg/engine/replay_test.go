@@ -396,3 +396,52 @@ func TestReplayManySeeds(t *testing.T) {
 		}
 	}
 }
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// Between a checkpoint and an upgrade right after it the old cartridge still
+// admits inputs, so a replay from there depends on its version too.
+func TestForkFromCheckpointAtUpgrade(t *testing.T) {
+	carts := map[string]*mock{}
+	for _, name := range []string{"old", "new"} {
+		carts[name] = &mock{gate: awaitAll(1, []string{"go"}, "p1", "p2"), verbs: []abi.VerbSpec{{Name: "go"}},
+			verb: func(_ string, in abi.ExecInput) (abi.ExecOutput, error) { // a change, for the audit log to leave out
+				return out(create(fmt.Sprint(in.ActorID, in.Step), "mark", nil, ""))
+			}}
+	}
+	load := func(b []byte) (Cartridge, error) { return Cartridge{Runtime: carts[string(b)], Bundle: b}, nil }
+	b := store.NewMem(store.Meta{WorldSeed: 1})
+	opts := Options{AuditMode: store.AuditOff, CheckpointEvery: 2}
+	e := must(New(b, must(load([]byte("old"))), trio, opts))
+	turn := func(at uint64) {
+		t.Helper()
+		if res := must(e.SubmitAndRun(act("p1", fmt.Sprint(at), "go", at, nil), act("p2", fmt.Sprint(at), "go", at, nil))); res[1].Status != store.StatusCommitted {
+			t.Fatal(res)
+		}
+	}
+	turn(0)
+	turn(1)
+	must(e.Submit(act("p1", "early", "go", 2, nil))) // admitted by the old cartridge
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cart := must(load([]byte("new")))
+	e = must(Resume(b, load, &cart, opts))
+	must(e.SubmitAndRun(act("p2", "2", "go", 2, nil)))
+	if last := e.Last().Step; last != 3 {
+		t.Fatalf("at step %d", last)
+	}
+	fork := func(b store.Backend) error { return Fork(b, load, 3, store.NewMem(store.Meta{WorldSeed: 1})) }
+	if err := fork(b); err != nil {
+		t.Error(err)
+	}
+	other := tamper{Backend: b, versions: func(v []store.CartridgeVersion) { v[0].EngineVersion = "other" }}
+	if err := fork(other); err == nil || !strings.Contains(err.Error(), "other") {
+		t.Errorf("a fork that depends on another engine: %v", err)
+	}
+}

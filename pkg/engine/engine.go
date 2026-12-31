@@ -21,7 +21,7 @@ import (
 
 // EngineVersion pins the rules of this package. Bump it whenever a change could
 // alter a state hash, an events hash or an input result.
-const EngineVersion = "0.3.2-m5"
+const EngineVersion = "0.3.2-m5.1"
 
 const (
 	defaultRequestCache = 4096
@@ -540,9 +540,17 @@ func (e *Engine) Await(ctx context.Context, actorID, requestID string) (Result, 
 // step is then refused as stale_basis, and the actor should look again.
 // A slow reader sees only the latest Wake.
 func (e *Engine) Subscribe(actorID string, events bool) (<-chan Wake, func()) {
-	s := &subscription{actorID, events, make(chan Wake, 1)}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.subscribe(actorID, events)
+}
+
+func (e *Engine) subscribeAll(actorID string) (<-chan Wake, func()) {
+	return e.subscribe(actorID, true)
+}
+
+func (e *Engine) subscribe(actorID string, events bool) (<-chan Wake, func()) {
+	s := &subscription{actorID, events, make(chan Wake, 1)}
 	e.subs[s] = struct{}{}
 	return s.ch, func() {
 		e.mu.Lock()
@@ -551,18 +559,19 @@ func (e *Engine) Subscribe(actorID string, events bool) (<-chan Wake, func()) {
 	}
 }
 
-// RosterFunc learns the new records of actors that changed.
-type RosterFunc func([]abi.ActorRecord)
+// RosterFunc learns the new records of actors that changed at a step. subscribe is
+// Subscribe with events; the actor then misses no step after this one.
+type RosterFunc func(step uint64, changed []abi.ActorRecord, subscribe func(actorID string) (<-chan Wake, func()))
 
 // WatchActors calls f with every actor there is now, and then after each step
 // that spawned or retired actors. By then the step is durable, and no later one
 // has begun. f runs under the engine's lock: it must return soon and not call the
-// engine.
+// engine other than through subscribe.
 func (e *Engine) WatchActors(f RosterFunc) (cancel func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.roster[&f] = struct{}{}
-	f(store.NewOverlay(e.graph).Actors())
+	f(e.row.Step, store.NewOverlay(e.graph).Actors(), e.subscribeAll)
 	return func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()

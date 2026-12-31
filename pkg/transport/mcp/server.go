@@ -72,7 +72,7 @@ type seat struct {
 func New(h *host.Host, opts Options) (*Server, error) {
 	s := &Server{h: h, opts: opts, seats: map[string]*seat{}, verbs: map[string][]abi.VerbSpec{}, tools: map[string][]*sdk.Tool{}}
 	for _, id := range h.Actors() {
-		if _, err := s.seat(id); err != nil {
+		if _, err := s.seat(context.Background(), id); err != nil {
 			return nil, err
 		}
 	}
@@ -80,19 +80,19 @@ func New(h *host.Host, opts Options) (*Server, error) {
 }
 
 // seat returns the seat of an actor who has access now.
-func (s *Server) seat(actorID string) (*seat, error) {
-	gone, err := s.h.Gone(actorID)
+func (s *Server) seat(ctx context.Context, actorID string) (*seat, error) {
+	gone, err := s.h.Gone(ctx, actorID)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if t := s.seats[actorID]; t != nil && t.gone == gone {
+	if t := s.seats[actorID]; t != nil && (t.gone == gone || t.stdio) {
 		return t, nil
 	}
 	name, version := s.h.Name()
 	rules, _ := s.h.Rules()
-	t := &seat{s: s, actor: actorID, gone: gone, channels: s.h.HasChannels(), have: map[string]*sdk.Tool{}}
+	t := &seat{s: s, actor: actorID, gone: gone, stdio: s.h.Stdio(actorID), channels: s.h.HasChannels(), have: map[string]*sdk.Tool{}}
 	t.srv = sdk.NewServer(&sdk.Implementation{Name: "age-" + name, Version: version}, &sdk.ServerOptions{
 		Instructions: instructions,
 		PageSize:     10_000,
@@ -119,8 +119,8 @@ var private = sdk.Cacheable{CacheScope: "private"}
 // sessions: every request stands for itself.
 func (s *Server) Handler() http.Handler {
 	return s.h.Authenticate(sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
-		t, err := s.seat(host.ActorOf(r.Context()))
-		if err != nil || s.h.Revoked(r.Context()) {
+		t, err := s.seat(r.Context(), host.ActorOf(r.Context()))
+		if err != nil {
 			return nil
 		}
 		return t.srv
@@ -130,11 +130,10 @@ func (s *Server) Handler() http.Handler {
 // ServeStdio serves one actor over a pair of streams until the client closes in
 // or ctx is done.
 func (s *Server) ServeStdio(ctx context.Context, actorID string, in io.ReadCloser, out io.WriteCloser) error {
-	t, err := s.seat(actorID)
+	t, err := s.seat(ctx, actorID)
 	if err != nil {
 		return fmt.Errorf("mcp: actor %q: %w", actorID, err)
 	}
-	t.stdio = true
 	err = t.srv.Run(ctx, &sdk.IOTransport{Reader: in, Writer: out})
 	if errors.Is(err, io.EOF) || ctx.Err() != nil {
 		return nil
@@ -217,11 +216,15 @@ func (t *seat) sync() error {
 func (t *seat) follow() {
 	wakes, cancel := t.s.h.Subscribe(t.actor)
 	defer cancel()
+	gone := t.gone
+	if t.stdio { // the client may still see its actor come back
+		gone = t.s.h.Done()
+	}
 	for {
 		select {
 		case <-wakes:
 			t.sync() // the next request of the client reports an error
-		case <-t.gone:
+		case <-gone:
 			t.s.mu.Lock()
 			if t.s.seats[t.actor] == t {
 				delete(t.s.seats, t.actor)
@@ -336,13 +339,13 @@ func (t *seat) wait(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToo
 	return t.answered(t.s.h.Wait(ctx, t.actor, since))
 }
 
-func (t *seat) readChannel(_ context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+func (t *seat) readChannel(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 	var id string
 	var after, limit *uint64
 	if err := only(req.Params.Arguments, map[string]any{"channel_id": &id, "after_seq": &after, "limit": &limit}); err != nil {
 		return t.failed(err)
 	}
-	body, err := t.s.h.Channel(t.actor, id, value(after), value(limit))
+	body, err := t.s.h.Channel(ctx, t.actor, id, value(after), value(limit))
 	if err != nil {
 		return t.failed(err)
 	}
@@ -382,7 +385,7 @@ func (t *seat) resources(rules bool) {
 func (t *seat) intercept(next sdk.MethodHandler) sdk.MethodHandler {
 	return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 		if !t.stdio {
-			if now, err := t.s.h.Gone(t.actor); err != nil || now != t.gone { // the seat is another's
+			if now, err := t.s.h.Gone(ctx, t.actor); err != nil || now != t.gone { // the seat is another's
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "the actor no longer has access"}
 			}
 		}
@@ -412,7 +415,7 @@ func rpcError(err error) error {
 	return &jsonrpc.Error{Code: code, Message: known.Error()}
 }
 
-func (t *seat) read(_ context.Context, req *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+func (t *seat) read(ctx context.Context, req *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
 	base, channel, query, ok := parseURI(req.Params.URI)
 	if !ok {
 		return nil, sdk.ResourceNotFoundError(req.Params.URI)
@@ -429,13 +432,13 @@ func (t *seat) read(_ context.Context, req *sdk.ReadResourceRequest) (*sdk.ReadR
 	switch base {
 	case host.URIState:
 		var v abi.StateSnapshot
-		if v, err = t.s.h.State(t.actor); err == nil {
+		if v, err = t.s.h.State(ctx, t.actor); err == nil {
 			body, err = json.Marshal(v)
 		}
 	case host.URIChronicle:
 		since := number("since_seq")
 		if ok {
-			body, err = t.s.h.Chronicle(t.actor, since)
+			body, err = t.s.h.Chronicle(ctx, t.actor, since)
 		}
 	case host.URIChannel:
 		after, limit := number("after_seq"), number("limit")
@@ -443,7 +446,7 @@ func (t *seat) read(_ context.Context, req *sdk.ReadResourceRequest) (*sdk.ReadR
 			return nil, sdk.ResourceNotFoundError(req.Params.URI)
 		}
 		if ok {
-			body, err = t.s.h.Channel(t.actor, channel, after, limit)
+			body, err = t.s.h.Channel(ctx, t.actor, channel, after, limit)
 		}
 	case host.URIRules:
 		var rules string

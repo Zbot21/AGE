@@ -440,6 +440,12 @@ func TestAdmission(t *testing.T) {
 	if _, err := e.Submit(act("p1", "", "go", 0, ok)); !errors.Is(err, ErrMalformed) {
 		t.Errorf("missing request_id: %v", err)
 	}
+	if _, err := e.Submit(act("p1", RequestRef("p2", "f"), "go", 0, ok)); !errors.Is(err, ErrMalformed) {
+		t.Errorf("a request_id that reads as another actor's: %v", err)
+	}
+	if _, err := e.Control(abi.ControlInput{Kind: "advance", ControlID: "a\x00b"}); !errors.Is(err, ErrMalformed) {
+		t.Errorf("a control_id with NUL: %v", err)
+	}
 	if _, err := e.Submit(act("p1", "f", "go", 0, props{"n": abi.Str("\xff")})); !errors.Is(err, ErrMalformed) {
 		t.Errorf("bad text: %v", err)
 	}

@@ -32,7 +32,7 @@ type ExecInput struct {
 type ExecOutput struct {
 	Mutations []Mutation       `json:"mutations"`
 	Events    []Event          `json:"events"`
-	Meta      map[string]Value `json:"meta,omitempty"`
+	Meta      map[string]Value `json:"meta,omitempty"`  // ExecOutput.Meta; Starlark verbs have no way to set it
 	Error     string           `json:"error,omitempty"` // Lens-safe soft rule rejection
 }
 

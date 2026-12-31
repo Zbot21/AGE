@@ -111,7 +111,7 @@ func (e *Engine) control(c abi.ControlInput, model string) (Result, error) {
 		return Result{}, e.err
 	}
 	for _, s := range []string{c.ControlID, c.Kind, c.ActorID, model} {
-		if !utf8.ValidString(s) {
+		if !utf8.ValidString(s) || strings.ContainsRune(s, 0) {
 			return Result{}, ErrMalformed
 		}
 	}
@@ -190,6 +190,9 @@ func (e *Engine) Lookup(actorID, requestID string) (Result, bool, error) {
 func checkRequest(r *abi.ActionRequest) error {
 	if r.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrMalformed)
+	}
+	if strings.ContainsRune(r.RequestID, 0) { // see RequestRef
+		return fmt.Errorf("%w: request_id contains NUL", ErrMalformed)
 	}
 	if strings.HasPrefix(r.RequestID, reservedPrefix) {
 		return fmt.Errorf("%w: request_id may not start with %q", ErrMalformed, reservedPrefix)

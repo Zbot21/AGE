@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -39,9 +40,7 @@ type remote struct {
 	woken  uint64        // step of the last wake
 	change chan struct{} // closed at the next wake
 
-	logging  sync.Mutex // held while the engine logs a connection
-	attached bool       // connect is in the input log, or somebody else sees to it
-	left     bool       // nothing may be logged any more
+	attached atomic.Bool // connect is in the input log, or somebody else sees to it
 }
 
 func noAccess() *Error {
@@ -51,7 +50,8 @@ func noAccess() *Error {
 // newRemote is for an actor whose driver logs the connection.
 func (h *Host) newRemote(r Remote) *remote {
 	out := &remote{h: h, actor: r.ActorID, model: r.ModelID, sum: sha256.Sum256([]byte(r.Token)), stdio: r.Token == "",
-		attached: true, lost: make(chan struct{}), change: make(chan struct{})}
+		lost: make(chan struct{}), change: make(chan struct{})}
+	out.attached.Store(true)
 	out.ctx, out.cancel = context.WithCancel(h.ctx)
 	return out
 }
@@ -68,7 +68,7 @@ func (h *Host) admit(r *remote) {
 // before anybody can see the step. Run does the rest. An actor that is retired and
 // spawned again within one step has only changed, as that is how the rules give it
 // another role: it stays.
-func (h *Host) roster(actors []abi.ActorRecord) {
+func (h *Host) roster(step uint64, actors []abi.ActorRecord, subscribe func(string) (<-chan engine.Wake, func())) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.ctx.Err() != nil {
@@ -91,14 +91,17 @@ func (h *Host) roster(actors []abi.ActorRecord) {
 		case h.stdio[a.ActorID].ActorID != "": // its client never left
 			r = h.newRemote(h.stdio[a.ActorID])
 			h.admit(r)
-			go func() { r.follow(r.subscribe()) }()
+			r.woken = step
+			go r.follow(subscribe(a.ActorID))
 		case h.opts.OnToken != nil:
 			token := rand.Text()
 			r = h.newRemote(Remote{ActorID: a.ActorID, Token: token})
-			r.minted, r.attached = true, false
+			r.minted = true
+			r.attached.Store(false)
 			h.admit(r)
 			h.spawned = append(h.spawned, Credential{a.ActorID, a.Role, token})
-			go func() { r.follow(r.subscribe()) }()
+			r.woken = step
+			go r.follow(subscribe(a.ActorID))
 		}
 	}
 	h.Kick()
@@ -123,11 +126,14 @@ func (h *Host) tellRoster() error {
 }
 
 // attach logs that an actor is present when its client first comes, so that the
-// gate can wait for it.
+// gate can wait for it. One that has been retired meanwhile stays absent.
 func (h *Host) attach(r *remote) error {
-	r.logging.Lock()
-	defer r.logging.Unlock()
-	if r.attached || r.left {
+	if r.attached.Load() {
+		return nil
+	}
+	h.logging.Lock()
+	defer h.logging.Unlock()
+	if now, _ := h.remote(r.actor); r.attached.Load() || now != r {
 		return nil
 	}
 	select {
@@ -141,15 +147,19 @@ func (h *Host) attach(r *remote) error {
 	if _, err := h.e.Connect(r.actor, driverToken, r.model); err != nil {
 		return err
 	}
-	r.attached = true
+	r.attached.Store(true) // if a step has just retired it, detach is still to come
 	h.Kick()
 	return nil
 }
 
+// detach logs that a retired actor is absent, unless it is back already and the
+// new client has come.
 func (h *Host) detach(r *remote) error {
-	r.logging.Lock()
-	defer r.logging.Unlock()
-	r.left = true
+	h.logging.Lock()
+	defer h.logging.Unlock()
+	if now, err := h.remote(r.actor); err == nil && now.attached.Load() {
+		return nil
+	}
 	if r.stdio || !slices.Contains(h.e.Connected(), r.actor) {
 		return nil
 	}
@@ -168,8 +178,8 @@ func (h *Host) Attached() []string {
 
 // Gone is closed when the actor loses its access or the host closes. It is a
 // different channel each time the actor gets access.
-func (h *Host) Gone(actorID string) (<-chan struct{}, error) {
-	r, err := h.remote(actorID)
+func (h *Host) Gone(ctx context.Context, actorID string) (<-chan struct{}, error) {
+	r, err := h.asking(ctx, actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -186,15 +196,11 @@ func (h *Host) asking(ctx context.Context, actorID string) (*remote, error) {
 	return r, err
 }
 
-// Revoked reports whether the actor whose token came with a request has lost its
-// access since.
-func (h *Host) Revoked(ctx context.Context) bool {
-	who, ok := ctx.Value(actorKey{}).(*remote)
-	if !ok {
-		return false
-	}
-	r, _ := h.remote(who.actor)
-	return who != r
+// Stdio reports whether the actor's client has no token. Such a client stays when
+// the actor is retired, and acts for it again if it comes back.
+func (h *Host) Stdio(actorID string) bool {
+	_, ok := h.stdio[actorID]
+	return ok
 }
 
 func (r *remote) gone() bool { return r.ctx.Err() != nil && r.h.ctx.Err() == nil }

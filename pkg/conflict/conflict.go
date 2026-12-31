@@ -7,16 +7,14 @@
 //
 // What conflicts, between two different batches:
 //
-//   - write_write: both make a change other than "add" to the same prop path, tag,
-//     owner, relation, actor record or scheduled event, or both create or both
-//     delete the same entity. "add" never conflicts with another "add".
+//   - write_write: both make a change to the same prop path, tag, owner, relation,
+//     actor record or scheduled event, or both create or both delete the same
+//     entity. Two prop paths are the same here if one lies inside the other, as
+//     "stats" and "stats.hp" do. "add" never conflicts with another "add" to the
+//     same path, but it does with a set_prop or del_prop, which would undo it.
 //   - delete_modify: one deletes an entity or unlinks a relation, and the other
 //     changes it, "add" included, or changes a relation that ends at the entity.
 //   - lock_contention: both hold a mutation with the same lock_key.
-//
-// Two different paths are two targets, even when one lies inside the other, and
-// a path that one batch adds to and another one sets is no conflict: the changes
-// then apply in the order of priority.
 package conflict
 
 import (
@@ -93,13 +91,13 @@ func relationTarget(r *abi.RelationDelta) target {
 	return target{onRelation, r.FromID, r.RelType, r.ToID}
 }
 
-// writeOf returns what a mutation other than "add" writes. A scheduled event
-// without an ID gets a fresh one, so nobody else can mean it.
+// writeOf returns what a mutation writes. A scheduled event without an ID gets a
+// fresh one, so nobody else can mean it.
 func writeOf(m *abi.Mutation) (t target, ok bool) {
 	switch m.Op {
 	case "create", "delete":
 		return target{class: onEntity, a: m.EntityID}, true
-	case "set_prop", "del_prop":
+	case "set_prop", "del_prop", "add":
 		return target{class: onPath, a: m.EntityID, b: m.Path}, true
 	case "add_tag", "del_tag":
 		return target{class: onTag, a: m.EntityID, b: m.Tag}, true
@@ -121,10 +119,49 @@ func writeOf(m *abi.Mutation) (t target, ok bool) {
 	return target{}, false
 }
 
+// deeds are the ways in which a batch touches a target.
+type deeds uint8
+
+const (
+	changes deeds = 1 << iota
+	deletes
+	adds   // "add" to exactly this path
+	within // any write to a path inside this one
+	kinds  = 4
+)
+
+func deedOf(m *abi.Mutation) deeds {
+	switch m.Op {
+	case "delete", "unlink":
+		return deletes
+	case "add":
+		return adds
+	}
+	return changes
+}
+
+// against says what of another batch each deed is in conflict with.
+func against(kind string, d deeds) deeds {
+	if kind == DeleteModify {
+		return [...]deeds{changes: deletes, deletes: changes, within: 0}[d]
+	}
+	return [...]deeds{changes: changes | adds | within, deletes: deletes, adds: changes | within, within: changes | adds}[d]
+}
+
+// clash reports whether two batches that do x and y to one target are in conflict.
+func clash(kind string, x, y deeds) bool {
+	for d := deeds(1); d < 1<<kinds; d <<= 1 {
+		if x&d != 0 && y&against(kind, d) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // claim is what one batch does to a target.
 type claim struct {
-	batch            int // index
-	deletes, changes bool
+	batch int // index
+	deeds deeds
 }
 
 // table collects the claims on targets. Batches are visited in order, so the
@@ -139,7 +176,7 @@ type node struct {
 	prev int32 // the previous claim on the same target, or -1
 }
 
-func (t *table) add(on target, batch int, deletes bool) {
+func (t *table) add(on target, batch int, d deeds) {
 	if t.last == nil {
 		t.last = map[target]int32{}
 	}
@@ -151,8 +188,7 @@ func (t *table) add(on target, batch int, deletes bool) {
 		t.last[on] = int32(len(t.nodes))
 		t.nodes = append(t.nodes, node{claim{batch: batch}, prev})
 	}
-	c := &t.nodes[t.last[on]]
-	c.deletes, c.changes = c.deletes || deletes, c.changes || !deletes
+	t.nodes[t.last[on]].deeds |= d
 }
 
 // each calls f for every target that several batches claim, in no fixed order.
@@ -170,20 +206,11 @@ func (t *table) each(f func(on target, claims []claim)) {
 	}
 }
 
-// found is a conflict with the claims of the batches in it. A delete_modify is
-// between batches that delete and batches that change the target. The others are
-// between batches that do the same.
+// found is a conflict with the claims of the batches in it.
 type found struct {
 	key, kind string
 	on        target
 	claims    []claim
-}
-
-func (f *found) clash(x, y claim) bool {
-	if f.kind == DeleteModify {
-		return (x.deletes && y.changes) || (x.changes && y.deletes)
-	}
-	return (x.deletes && y.deletes) || (x.changes && y.changes)
 }
 
 // Set is a list of batches with the conflicts between them.
@@ -211,13 +238,23 @@ func Detect(batches []abi.CandidateBatch) *Set {
 	}
 	each(func(i int, m *abi.Mutation) {
 		if m.LockKey != "" {
-			locks.add(target{class: onLock, a: m.LockKey}, i, false)
+			locks.add(target{class: onLock, a: m.LockKey}, i, changes)
 		}
 		if t, ok := writeOf(m); ok {
-			deletes := m.Op == "delete" || m.Op == "unlink"
-			writes.add(t, i, deletes)
-			if deletes {
+			d := deedOf(m)
+			writes.add(t, i, d)
+			if d == deletes {
 				removed[t] = true
+			}
+			if t.class == onPath {
+				for up := t.b; ; {
+					dot := strings.LastIndexByte(up, '.')
+					if dot < 0 {
+						break
+					}
+					up = up[:dot]
+					writes.add(target{class: onPath, a: t.a, b: up}, i, within)
+				}
 			}
 		}
 	})
@@ -228,16 +265,16 @@ func Detect(batches []abi.CandidateBatch) *Set {
 		each(func(i int, m *abi.Mutation) {
 			if m.EntityID != "" {
 				if t := (target{class: onEntity, a: m.EntityID}); removed[t] {
-					touched.add(t, i, m.Op == "delete")
+					touched.add(t, i, modifies(m))
 				}
 			}
 			if r := m.Relation; r != nil {
 				if t := relationTarget(r); removed[t] {
-					touched.add(t, i, m.Op == "unlink")
+					touched.add(t, i, modifies(m))
 				}
 				for _, end := range []string{r.FromID, r.ToID} { // deleting an entity takes its relations with it
 					if t := (target{class: onEntity, a: end}); removed[t] {
-						touched.add(t, i, false)
+						touched.add(t, i, changes)
 					}
 				}
 			}
@@ -251,31 +288,25 @@ func Detect(batches []abi.CandidateBatch) *Set {
 	return s
 }
 
+// modifies is deedOf for delete_modify, where every change is alike.
+func modifies(m *abi.Mutation) deeds {
+	if d := deedOf(m); d == deletes {
+		return d
+	}
+	return changes
+}
+
 // collect keeps, for every target, the claims that clash with another one.
 func (s *Set) collect(t *table, kind string) {
 	t.each(func(on target, claims []claim) {
-		deletes, changes := 0, 0
+		var once, more deeds // what at least one batch does, and what several do
 		for _, c := range claims {
-			if c.deletes {
-				deletes++
-			}
-			if c.changes {
-				changes++
-			}
+			once, more = once|c.deeds, more|once&c.deeds
 		}
 		f := found{on: on, kind: kind}
 		for _, c := range claims {
-			d, m := deletes, changes // of the other batches
-			if c.deletes {
-				d--
-			}
-			if c.changes {
-				m--
-			}
-			if kind == DeleteModify {
-				d, m = m, d
-			}
-			if (c.deletes && d > 0) || (c.changes && m > 0) {
+			others := more | once&^c.deeds
+			if clash(kind, c.deeds, others) {
 				f.claims = append(f.claims, c)
 			}
 		}
@@ -313,13 +344,12 @@ func (s *Set) FirstWins() []bool {
 		}
 	}
 	accepted := make([]bool, len(s.batches))
-	won := make([]claim, len(s.found)) // everything the accepted batches of a conflict do
+	won := make([]deeds, len(s.found)) // everything the accepted batches of a conflict do
 	for b, parts := range of {
-		accepted[b] = !slices.ContainsFunc(parts, func(p part) bool { return s.found[p.found].clash(p.claim, won[p.found]) })
+		accepted[b] = !slices.ContainsFunc(parts, func(p part) bool { return clash(s.found[p.found].kind, p.deeds, won[p.found]) })
 		if accepted[b] {
 			for _, p := range parts {
-				w := &won[p.found]
-				w.deletes, w.changes = w.deletes || p.deletes, w.changes || p.changes
+				won[p.found] |= p.deeds
 			}
 		}
 	}

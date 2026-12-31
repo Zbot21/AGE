@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -68,7 +69,14 @@ func TestDetectAndResolve(t *testing.T) {
 	}{
 		{"nothing", nil, nil, "", ""},
 		{"adds accumulate", []ms{{add("e", "n")}, {add("e", "n"), add("e", "n")}, {add("e", "n")}}, nil, "ABC", "ABC"},
-		{"add and set", []ms{{add("e", "n")}, {set("e", "n")}}, nil, "AB", "AB"},
+		{"add and set", []ms{{add("e", "n")}, {set("e", "n")}, {add("e", "n")}}, []string{"entity:e/n write_write ABC"}, "AC", ""},
+		{"set and add", []ms{{set("e", "n")}, {add("e", "n")}, {add("e", "m")}}, []string{"entity:e/n write_write AB"}, "AC", "C"},
+		{"add and delete", []ms{{add("e", "n")}, {{Op: "del_prop", EntityID: "e", Path: "n"}}}, []string{"entity:e/n write_write AB"}, "A", ""},
+		{"inside another path", []ms{{set("e", "s.hp")}, {set("e", "s")}, {add("e", "s.mp")}, {set("e", "st")}, {set("f", "s")}},
+			[]string{"entity:e/s write_write ABC"}, "ACDE", "DE"}, // the two inside get along
+		{"deep inside", []ms{{set("e", "a.b")}, {add("e", "a.b.c.d")}, {set("e", "a.x")}, {add("e", "a")}},
+			[]string{"entity:e/a write_write ABCD", "entity:e/a.b write_write AB"}, "AC", ""},
+		{"add outside", []ms{{add("e", "a")}, {add("e", "a.b")}, {add("e", "a")}}, []string{"entity:e/a write_write ABC"}, "AC", ""},
 		{"different targets", []ms{{set("e", "n"), tag("add_tag", "e", "x")}, {set("e", "m"), tag("add_tag", "e", "y")}, {set("f", "n"), on("set_owner", "e")}},
 			nil, "ABC", "ABC"},
 		{"one batch alone", []ms{{set("e", "n"), set("e", "n"), lock(add("e", "n"), "l"), lock(add("e", "n"), "l"), on("delete", "e")}}, nil, "A", "A"},
@@ -155,7 +163,7 @@ func TestPolicyNames(t *testing.T) {
 // they conflict, and runs it twice to see that nothing depends on map order.
 func TestAgainstPairs(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
-	ids, paths := []string{"a", "b"}, []string{"x", "y"}
+	ids, paths := []string{"a", "b"}, []string{"x", "y", "x.y", "x.y.z"}
 	pick := func(s []string) string { return s[r.IntN(len(s))] }
 	gen := func() abi.Mutation {
 		m := []abi.Mutation{set(pick(ids), pick(paths)), add(pick(ids), pick(paths)), on("delete", pick(ids)), tag("add_tag", pick(ids), pick(paths)),
@@ -183,6 +191,25 @@ func TestAgainstPairs(t *testing.T) {
 				if i != j {
 					pair[[2]int{i, j}] = Detect([]abi.CandidateBatch{bs[min(i, j)], bs[max(i, j)]}).Any()
 				}
+			}
+		}
+		// Whether two batches clash over a prop, worked out without Detect.
+		over := func(x, y abi.CandidateBatch) bool {
+			for _, m := range x.Mutations {
+				for _, n := range y.Mutations {
+					if m.Path == "" || n.Path == "" || m.EntityID != n.EntityID {
+						continue
+					}
+					if m.Path == n.Path && (m.Op != "add" || n.Op != "add") || strings.HasPrefix(m.Path, n.Path+".") || strings.HasPrefix(n.Path, m.Path+".") {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		for ij, clash := range pair {
+			if over(bs[ij[0]], bs[ij[1]]) && !clash {
+				t.Fatalf("%v and %v get along", bs[ij[0]], bs[ij[1]])
 			}
 		}
 		// In first_wins an accepted batch conflicts with no other accepted one, and

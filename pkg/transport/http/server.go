@@ -56,7 +56,7 @@ func send(w http.ResponseWriter, v any, err error) {
 }
 
 func (a api) state(w http.ResponseWriter, r *http.Request) {
-	v, err := a.h.State(host.ActorOf(r.Context()))
+	v, err := a.h.State(r.Context(), host.ActorOf(r.Context()))
 	send(w, v, err)
 }
 
@@ -69,7 +69,7 @@ func (a api) chronicle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	body, err := a.h.Chronicle(host.ActorOf(r.Context()), since)
+	body, err := a.h.Chronicle(r.Context(), host.ActorOf(r.Context()), since)
 	send(w, json.RawMessage(body), err)
 }
 
@@ -143,7 +143,7 @@ func (a api) control(w http.ResponseWriter, r *http.Request) {
 // by its timing, because heartbeats follow the clock alone. It closes after
 // telling that the run has ended, which everybody may know.
 func (a api) events(w http.ResponseWriter, r *http.Request) {
-	gone, err := a.h.Gone(host.ActorOf(r.Context()))
+	gone, err := a.h.Gone(r.Context(), host.ActorOf(r.Context()))
 	if err != nil {
 		fail(w, err)
 		return

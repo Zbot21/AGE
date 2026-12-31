@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -44,8 +45,8 @@ type chroniclePage struct {
 
 // Chronicle returns, as JSON, the events the actor saw after its own sequence
 // number since.
-func (h *Host) Chronicle(actorID string, since uint64) ([]byte, error) {
-	if _, err := h.remote(actorID); err != nil {
+func (h *Host) Chronicle(ctx context.Context, actorID string, since uint64) ([]byte, error) {
+	if _, err := h.asking(ctx, actorID); err != nil {
 		return nil, err
 	}
 	since = min(since, 1<<62)
@@ -144,8 +145,8 @@ type channelPage struct {
 // oldest first, that the actor may read. Recent ones come from the world and
 // compacted ones from the actor's chronicle; which is which does not show. It
 // runs no step and logs no input. limit 0 means the default.
-func (h *Host) Channel(actorID, channelID string, after, limit uint64) ([]byte, error) {
-	if _, err := h.remote(actorID); err != nil {
+func (h *Host) Channel(ctx context.Context, actorID, channelID string, after, limit uint64) ([]byte, error) {
+	if _, err := h.asking(ctx, actorID); err != nil {
 		return nil, err
 	}
 	if limit == 0 {

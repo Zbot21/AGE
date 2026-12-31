@@ -678,7 +678,7 @@ func (r *run) commit() error {
 	}
 	if len(actors) > 0 {
 		for f := range e.roster {
-			(*f)(actors)
+			(*f)(r.next, actors, e.subscribeAll)
 		}
 	}
 	return nil

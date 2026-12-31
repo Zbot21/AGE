@@ -212,9 +212,10 @@ func stateAt(b store.Backend, load Loader, step uint64) (*store.State, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A version that did not commit any of the steps to replay does not matter.
+	// A version that has no part in the steps to replay does not matter. One that was
+	// replaced right at the checkpoint has: it admitted what came before the upgrade.
 	for i, v := range versions {
-		replaced := from != nil && i+1 < len(versions) && versions[i+1].FromStep <= from.Row.Step
+		replaced := from != nil && i+1 < len(versions) && versions[i+1].FromStep < from.Row.Step
 		if replaced || (i > 0 && v.FromStep >= step) {
 			continue
 		}

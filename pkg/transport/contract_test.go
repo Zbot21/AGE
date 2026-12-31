@@ -74,6 +74,7 @@ func TestActionContract(t *testing.T) {
 			before := len(r.inputs())
 			r.refused(p1.Act("", 2, "use_move", tackle()), "malformed_request")
 			r.refused(p1.Act("engine:x", 2, "use_move", tackle()), "malformed_request")
+			r.refused(p1.Act("p2\x00a", 2, "use_move", tackle()), "malformed_request") // would read as p2's request a
 			r.refused(p1.Act("f", 2, "use_move", args{"move": 1.5}), "malformed_request")
 			if n := len(r.inputs()); n != before {
 				t.Errorf("%d inputs came from nowhere", n-before)
