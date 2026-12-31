@@ -429,7 +429,7 @@ func (e *Engine) checkArgs(spec *abi.VerbSpec, req *abi.ActionRequest, w *world)
 		}
 		choices := p.Enum
 		if p.Type == "dynamic_enum" {
-			view, err := e.project(req.ActorID, req.Role, w)
+			view, err := project(e.cart.Runtime, req.ActorID, req.Role, w)
 			if err != nil {
 				return "", err
 			}

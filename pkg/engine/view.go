@@ -15,10 +15,52 @@ func (e *Engine) committedWorld() *world {
 	return &world{ov: store.NewOverlay(e.graph), step: e.row.Step, time: e.row.Time, kind: e.row.StepKind, connected: e.connected}
 }
 
-func (e *Engine) project(actorID, role string, w *world) (abi.StateSnapshot, error) {
-	v, err := guard(func() (abi.StateSnapshot, error) { return e.cart.Runtime.ProjectView(actorID, role, w) })
-	v.Step, v.Time, v.StepKind = w.step, w.time, w.kind
+func project(rt abi.Runtime, actorID, role string, w abi.WorldReadOnly) (abi.StateSnapshot, error) {
+	v, err := guard(func() (abi.StateSnapshot, error) { return rt.ProjectView(actorID, role, w) })
+	v.Step, v.Time, v.StepKind = w.Step(), w.Time(), w.StepKind()
 	return v, err
+}
+
+// ServedView is a snapshot as View hands it to an actor: what the lens of its role
+// shows, with the status of the gate and what the actor may do.
+type ServedView = abi.StateSnapshot
+
+// ReconstructServedView makes the view that an actor with a role was served of a
+// world while the gate stood as given, and its hash as in
+// input_log.observed_view_hash. It is for tools that look back at a run: world must
+// answer as the engine's did, connected actors included.
+func ReconstructServedView(rt abi.Runtime, world abi.WorldReadOnly, gate abi.GateDecision, actorID, role string) (ServedView, [32]byte, error) {
+	var hash [32]byte
+	actor, ok := findActor(world, actorID)
+	if !ok {
+		return ServedView{}, hash, fmt.Errorf("engine: no actor %q", actorID)
+	}
+	v, err := project(rt, actorID, role, world)
+	if err != nil {
+		return v, hash, err
+	}
+	if v, err = offer(rt, world, v, &gate, actorID, role, actor.Active); err != nil {
+		return v, hash, err
+	}
+	sum, err := ViewHash(v)
+	copy(hash[:], sum)
+	return v, hash, err
+}
+
+// findActor looks an actor up, without a copy of the whole roster if the world
+// can do that.
+func findActor(w abi.WorldReadOnly, id string) (*abi.ActorRecord, bool) {
+	if w, ok := w.(interface {
+		GetActor(id string) (*abi.ActorRecord, bool)
+	}); ok {
+		return w.GetActor(id)
+	}
+	actors := w.Actors()
+	i := slices.IndexFunc(actors, func(a abi.ActorRecord) bool { return a.ActorID == id })
+	if i < 0 {
+		return nil, false
+	}
+	return &actors[i], true
 }
 
 // View projects the world through an actor's lens on demand, entirely from RAM.
@@ -183,7 +225,7 @@ func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 	if !ok {
 		return abi.StateSnapshot{}, fmt.Errorf("engine: no actor %q", actorID)
 	}
-	v, err := e.project(actorID, actor.Role, w)
+	v, err := project(e.cart.Runtime, actorID, actor.Role, w)
 	if err != nil || e.err != nil { // a stopped run can still be looked at, but not acted in
 		return v, err
 	}
@@ -191,21 +233,26 @@ func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 	if err != nil {
 		return v, err
 	}
+	return offer(e.cart.Runtime, w, v, &gate, actorID, actor.Role, actor.Active)
+}
+
+// offer completes a projection with the gate's status and the actor's affordances.
+func offer(rt abi.Runtime, w abi.WorldReadOnly, v abi.StateSnapshot, gate *abi.GateDecision, actorID, role string, active bool) (abi.StateSnapshot, error) {
 	seen := v // what resolvers get, here as at admission: the bare projection
 	v.Status = gate.Status
-	i := slices.IndexFunc(gate.AwaitedActors, func(a abi.AwaitedActor) bool { return a.ActorID == actorID })
-	if v.Affordances != nil || i < 0 || gate.Status == abi.GateEnded || !actor.Active {
+	prompt := awaited(gate, actorID)
+	if v.Affordances != nil || prompt == nil || gate.Status == abi.GateEnded || !active {
 		return v, nil
 	}
-	specs, err := guard(func() ([]abi.VerbSpec, error) { return e.cart.Runtime.ListVerbs(actor.Role), nil })
+	specs, err := guard(func() ([]abi.VerbSpec, error) { return rt.ListVerbs(role), nil })
 	if err != nil {
 		return v, err
 	}
 	for _, spec := range specs {
-		if !slices.Contains(gate.AwaitedActors[i].AllowedVerbs, spec.Name) {
+		if !slices.Contains(prompt.AllowedVerbs, spec.Name) {
 			continue
 		}
-		can, err := guard(func() (bool, error) { return e.cart.Runtime.CanUse(actorID, actor.Role, spec.Name, w) })
+		can, err := guard(func() (bool, error) { return rt.CanUse(actorID, role, spec.Name, w) })
 		if err != nil {
 			return v, err
 		}
@@ -217,9 +264,7 @@ func (e *Engine) view(actorID string) (abi.StateSnapshot, error) {
 			if p.Type != "dynamic_enum" {
 				continue
 			}
-			choices, err := guard(func() ([]string, error) {
-				return e.cart.Runtime.ResolveEnum(actorID, actor.Role, p.ResolverName, seen)
-			})
+			choices, err := guard(func() ([]string, error) { return rt.ResolveEnum(actorID, role, p.ResolverName, seen) })
 			if err != nil {
 				return v, err
 			}

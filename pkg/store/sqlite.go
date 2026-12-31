@@ -102,7 +102,7 @@ type SQLiteOptions struct {
 	// Synchronous is the SQLite synchronous pragma; empty means "NORMAL", which
 	// in WAL mode survives a process crash. "FULL" also survives power loss.
 	Synchronous string
-	// ReadOnly refuses every write to the save file.
+	// ReadOnly opens the save file as OpenReadOnly does.
 	ReadOnly bool
 	// AuditChunk is how many bytes of JSON one chunk of audit mutations holds
 	// before the next begins; 0 means 16 MiB.
@@ -116,6 +116,7 @@ type SQLite struct {
 	filter requestFilter
 	buf    []byte
 	ro     bool
+	temp   string // directory of the copy this reads, removed on Close
 
 	auditChunk int
 }
@@ -156,7 +157,11 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	s, err := openSQLite(path, opts)
+	open := openSQLite
+	if opts.ReadOnly {
+		open = openReadOnly
+	}
+	s, err := open(path, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -167,11 +172,12 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 	if err == nil && !opts.ReadOnly {
 		_, err = s.db.Exec(observerSchema + auditSchema)
 	}
-	if err == nil {
+	if err == nil && !opts.ReadOnly {
 		err = s.loadFilter()
 	}
 	if err != nil {
 		s.db.Close()
+		s.removeCopy()
 		return nil, err
 	}
 	return s, nil
@@ -192,12 +198,14 @@ func openSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 		return nil, err
 	}
 	pragmas := []string{"busy_timeout(5000)", "cache_size(-65536)"}
+	q := url.Values{}
 	if opts.ReadOnly {
 		pragmas = append(pragmas, "query_only(1)")
+		q.Set("mode", "ro") // without it, closing would move a crashed run's -wal into the file
 	} else {
 		pragmas = append(pragmas, "journal_mode(WAL)", "synchronous("+opts.Synchronous+")")
 	}
-	q := url.Values{"_pragma": pragmas}
+	q["_pragma"] = pragmas
 	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}).String()
 	db, err := sql.Open(opts.Driver, dsn)
 	if err != nil {
@@ -216,7 +224,7 @@ func (s *SQLite) Close() error {
 	for _, st := range s.stmts {
 		st.Close()
 	}
-	return errors.Join(err, s.db.Close())
+	return errors.Join(err, s.db.Close(), s.removeCopy())
 }
 
 func (s *SQLite) inTx(f func(tx *sql.Tx) error) error {
@@ -538,7 +546,7 @@ func (s *SQLite) LastArrival() (uint64, error) {
 // FindRequest looks up an idempotency key. Keys that were never logged are
 // answered from an in-memory filter without touching SQLite.
 func (s *SQLite) FindRequest(actorID, requestID string) (InputRow, bool, error) {
-	if !s.filter.mayContain(actorID, requestID) {
+	if !s.ro && !s.filter.mayContain(actorID, requestID) {
 		return InputRow{}, false, nil
 	}
 	rows, err := query(s, scanInput, `SELECT * FROM input_log WHERE actor_id = ? AND request_id = ?

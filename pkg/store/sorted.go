@@ -9,9 +9,29 @@ import (
 // sortedMap is a string-keyed map that is always in key order. Entries live in
 // bounded chunks, so inserts and deletes cost O(log n + chunkMax) and reads
 // never mutate the structure.
+//
+// Graphs that were cloned from one another share their maps. A map belongs to the
+// graph with the same owner; any other must take a copy before it writes.
 type sortedMap[V any] struct {
 	chunks [][]pair[V]
 	n      int
+	owner  *owner
+}
+
+// owner is the identity of a graph that shares maps with others. It is nil for
+// one that was never cloned, and for overlays.
+type owner struct{ _ byte }
+
+// claim makes m safe to write to for o, without a change to anybody else's map.
+func (m *sortedMap[V]) claim(o *owner) {
+	if m.owner == o {
+		return
+	}
+	chunks := make([][]pair[V], len(m.chunks))
+	for i, ch := range m.chunks {
+		chunks[i] = slices.Clone(ch)
+	}
+	m.chunks, m.owner = chunks, o
 }
 
 type pair[V any] struct {
@@ -152,21 +172,33 @@ func merge[V any](b, o cursor[V], shadowed func(key string, v V) bool, yield fun
 	}
 }
 
-// indexSet adds or removes an entry in a map of sortedMaps, dropping empties.
-func indexSet[V any](idx map[string]*sortedMap[V], bucket, key string, v V) {
-	m := idx[bucket]
+// indexSet adds an entry to a map of sortedMaps, as the graph o.
+func indexSet[V any](idx map[string]*sortedMap[V], o *owner, bucket, key string, v V) {
+	m := claimed(idx, o, bucket)
 	if m == nil {
-		m = &sortedMap[V]{}
+		m = &sortedMap[V]{owner: o}
 		idx[bucket] = m
 	}
 	m.set(key, v)
 }
 
-func indexDelete[V any](idx map[string]*sortedMap[V], bucket, key string) {
-	if m := idx[bucket]; m != nil {
+// indexDelete removes an entry, and its map once that is empty.
+func indexDelete[V any](idx map[string]*sortedMap[V], o *owner, bucket, key string) {
+	if m := claimed(idx, o, bucket); m != nil {
 		m.delete(key)
 		if m.n == 0 {
 			delete(idx, bucket)
 		}
 	}
+}
+
+func claimed[V any](idx map[string]*sortedMap[V], o *owner, bucket string) *sortedMap[V] {
+	m := idx[bucket]
+	if m != nil && m.owner != o {
+		c := *m
+		c.claim(o)
+		m = &c
+		idx[bucket] = m
+	}
+	return m
 }

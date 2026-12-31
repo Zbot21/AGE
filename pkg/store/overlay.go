@@ -184,11 +184,11 @@ func (o *Overlay) putEntity(id string, e *abi.Entity) {
 func (o *Overlay) placeEntity(id string, e *abi.Entity, present bool) {
 	if old := o.dirtyEntities[id]; old != nil {
 		if e == nil || e.Kind != old.Kind {
-			indexDelete(o.kindIndex, old.Kind, id)
+			indexDelete(o.kindIndex, nil, old.Kind, id)
 		}
 		for _, t := range old.Tags {
 			if e == nil || !hasTag(e.Tags, t) {
-				indexDelete(o.tagIndex, t, id)
+				indexDelete(o.tagIndex, nil, t, id)
 			}
 		}
 	}
@@ -198,9 +198,9 @@ func (o *Overlay) placeEntity(id string, e *abi.Entity, present bool) {
 	}
 	o.dirtyEntities[id] = e
 	if e != nil {
-		indexSet(o.kindIndex, e.Kind, id, e)
+		indexSet(o.kindIndex, nil, e.Kind, id, e)
 		for _, t := range e.Tags {
-			indexSet(o.tagIndex, t, id, e)
+			indexSet(o.tagIndex, nil, t, id, e)
 		}
 	}
 }
@@ -213,8 +213,8 @@ func (o *Overlay) putEdge(id string, ed *edge) {
 
 func (o *Overlay) placeEdge(id string, ed *edge, present bool) {
 	if old := o.dirtyEdges[id]; old != nil && ed == nil {
-		indexDelete(o.outEdges, old.rel.FromID, outKey(old.rel))
-		indexDelete(o.inEdges, old.rel.ToID, inKey(old.rel))
+		indexDelete(o.outEdges, nil, old.rel.FromID, outKey(old.rel))
+		indexDelete(o.inEdges, nil, old.rel.ToID, inKey(old.rel))
 	}
 	if !present {
 		delete(o.dirtyEdges, id)
@@ -222,8 +222,8 @@ func (o *Overlay) placeEdge(id string, ed *edge, present bool) {
 	}
 	o.dirtyEdges[id] = ed
 	if ed != nil {
-		indexSet(o.outEdges, ed.rel.FromID, outKey(ed.rel), ed)
-		indexSet(o.inEdges, ed.rel.ToID, inKey(ed.rel), ed)
+		indexSet(o.outEdges, nil, ed.rel.FromID, outKey(ed.rel), ed)
+		indexSet(o.inEdges, nil, ed.rel.ToID, inKey(ed.rel), ed)
 	}
 }
 
@@ -573,12 +573,12 @@ func (o *Overlay) edit(e *abi.Entity, m *abi.Mutation) error {
 			tags := make([]string, 0, len(e.Tags)+1)
 			tags = append(append(append(tags, e.Tags[:i]...), m.Tag), e.Tags[i:]...)
 			e.Tags = tags
-			indexSet(o.tagIndex, m.Tag, e.ID, e)
+			indexSet(o.tagIndex, nil, m.Tag, e.ID, e)
 		}
 	case "del_tag":
 		if i, ok := slices.BinarySearch(e.Tags, m.Tag); ok {
 			e.Tags = append(slices.Clone(e.Tags[:i]), e.Tags[i+1:]...)
-			indexDelete(o.tagIndex, m.Tag, e.ID)
+			indexDelete(o.tagIndex, nil, m.Tag, e.ID)
 		}
 	case "set_owner":
 		if err := validText("owner_role", m.OwnerRole); err != nil {
@@ -802,8 +802,8 @@ func (o *Overlay) Commit() {
 	for id, e := range o.dirtyEntities {
 		g.putEntity(id, e)
 	}
-	for id, a := range o.dirtyActors {
-		g.actors.set(id, a)
+	for _, a := range o.dirtyActors {
+		g.putActor(a)
 	}
 	for id, ev := range o.dirtyScheduled {
 		g.putScheduled(id, ev)

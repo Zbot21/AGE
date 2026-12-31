@@ -87,7 +87,9 @@ func loadCartridge(load Loader, v store.CartridgeVersion) (Cartridge, error) {
 func (e *Engine) restore(st *store.State, pending, conns []store.InputRow, arrival uint64) {
 	e.started = true
 	e.graph, e.promptVerbs, e.row, e.arrival = st.Graph, st.PromptVerbs, st.Row, arrival
-	e.hasher = store.HashWorld(st.Graph)
+	if e.hasher != nil {
+		e.hasher = store.HashWorld(st.Graph)
+	}
 	for _, row := range pending {
 		in := &input{row: row}
 		if row.Kind == store.KindAction || row.Kind == store.KindBotAction {
@@ -431,6 +433,7 @@ type checker struct {
 	rows          []store.StepRow
 	steps         uint64
 	diverged      error
+	unhashed      bool // the replaying engine leaves state hashes out
 }
 
 func (c *checker) Meta() (store.Meta, error) { return c.src.Meta() }
@@ -463,6 +466,9 @@ func (c *checker) check(cm *store.Commit) error {
 		}
 		want := c.rows[0]
 		c.rows = c.rows[1:]
+		if c.unhashed {
+			want.StateHash = store.Digest{}
+		}
 		switch {
 		case got.StateHash != want.StateHash:
 			return &Divergence{got.Step, fmt.Sprintf("state_hash is %s, recorded %s", got.StateHash, want.StateHash)}

@@ -148,9 +148,9 @@ type Engine struct {
 	kinds    map[string]bool
 
 	graph       *store.WorldGraph
-	hasher      *store.WorldHasher
-	started     bool          // step 0 has been committed
-	row         store.StepRow // latest committed step
+	hasher      *store.WorldHasher // nil only in ReplayStepFromInputs
+	started     bool               // step 0 has been committed
+	row         store.StepRow      // latest committed step
 	promptVerbs map[string][]string
 
 	arrival   uint64

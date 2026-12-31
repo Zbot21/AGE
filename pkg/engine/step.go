@@ -603,12 +603,16 @@ func (r *run) commit() error {
 	r.ov.SetEngine(eng)
 
 	changes := r.ov.Changes()
-	e.hasher.Update(changes)
+	var stateHash store.Digest
+	if e.hasher != nil {
+		e.hasher.Update(changes)
+		stateHash = e.hasher.Root(r.time)
+	}
 	events := make([]abi.Event, len(r.events))
 	for i := range r.events {
 		events[i] = r.events[i].Event
 	}
-	row := store.StepRow{Step: r.next, Time: r.time, StepKind: r.kind, StateHash: e.hasher.Root(r.time), EventsHash: store.EventsHash(events)}
+	row := store.StepRow{Step: r.next, Time: r.time, StepKind: r.kind, StateHash: stateHash, EventsHash: store.EventsHash(events)}
 	c := &store.Commit{Step: &row, Changes: changes, PromptVerbs: verbs, Events: r.events}
 	c.AuditMode = e.opts.AuditMode
 	if c.AuditMode == store.AuditOff {

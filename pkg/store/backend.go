@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"time"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -209,6 +210,14 @@ type State struct {
 	Graph       *WorldGraph
 	PromptVerbs map[string][]string // allowed_verbs each awaited actor was last prompted with
 	Row         StepRow
+}
+
+// Clone returns an independent copy of a state: stepping either one forward does
+// not show in the other. It shares all records, and copies an index only when one
+// of the two changes it. Several goroutines may clone one state at a time, also
+// while others read it.
+func (st *State) Clone() *State {
+	return &State{Graph: st.Graph.clone(), PromptVerbs: maps.Clone(st.PromptVerbs), Row: st.Row}
 }
 
 // Backend is a save file: SQLite, or RAM for --memory-only runs.

@@ -4,6 +4,8 @@ package store
 
 import (
 	"encoding/binary"
+	"maps"
+	"sync/atomic"
 
 	"github.com/Zbot21/AGE/pkg/abi"
 )
@@ -25,6 +27,21 @@ type WorldGraph struct {
 	scheduled map[string]*abi.ScheduledEvent
 	queue     sortedMap[*abi.ScheduledEvent] // keyed by (due_time, scheduled_seq)
 	engine    abi.EngineState
+	owner     atomic.Pointer[owner] // of the sortedMaps this graph may write to
+}
+
+// clone returns a graph with the same content that shares all records and, until
+// one of the two writes to them, the maps below the top level. It may run while
+// others read or clone g.
+func (g *WorldGraph) clone() *WorldGraph {
+	c := &WorldGraph{
+		entities: maps.Clone(g.entities), kindIndex: maps.Clone(g.kindIndex), tagIndex: maps.Clone(g.tagIndex),
+		outEdges: maps.Clone(g.outEdges), inEdges: maps.Clone(g.inEdges), actors: g.actors,
+		scheduled: maps.Clone(g.scheduled), queue: g.queue, engine: g.engine.Clone(),
+	}
+	c.owner.Store(new(owner))
+	g.owner.Store(new(owner))
+	return c
 }
 
 type edge struct {
@@ -70,13 +87,14 @@ func queueKey(ev *abi.ScheduledEvent) string {
 
 // putEntity installs e (or removes id when e is nil) and maintains the indexes.
 func (g *WorldGraph) putEntity(id string, e *abi.Entity) {
+	o := g.owner.Load()
 	if old := g.entities[id]; old != nil {
 		if e == nil || e.Kind != old.Kind {
-			indexDelete(g.kindIndex, old.Kind, id)
+			indexDelete(g.kindIndex, o, old.Kind, id)
 		}
 		for _, t := range old.Tags {
 			if e == nil || !hasTag(e.Tags, t) {
-				indexDelete(g.tagIndex, t, id)
+				indexDelete(g.tagIndex, o, t, id)
 			}
 		}
 	}
@@ -85,23 +103,31 @@ func (g *WorldGraph) putEntity(id string, e *abi.Entity) {
 		return
 	}
 	g.entities[id] = e
-	indexSet(g.kindIndex, e.Kind, id, e)
+	indexSet(g.kindIndex, o, e.Kind, id, e)
 	for _, t := range e.Tags {
-		indexSet(g.tagIndex, t, id, e)
+		indexSet(g.tagIndex, o, t, id, e)
 	}
 }
 
 func (g *WorldGraph) putRelation(ed *edge) {
-	indexSet(g.outEdges, ed.rel.FromID, outKey(ed.rel), ed)
-	indexSet(g.inEdges, ed.rel.ToID, inKey(ed.rel), ed)
+	o := g.owner.Load()
+	indexSet(g.outEdges, o, ed.rel.FromID, outKey(ed.rel), ed)
+	indexSet(g.inEdges, o, ed.rel.ToID, inKey(ed.rel), ed)
 }
 
 func (g *WorldGraph) deleteRelation(r *abi.Relation) {
-	indexDelete(g.outEdges, r.FromID, outKey(r))
-	indexDelete(g.inEdges, r.ToID, inKey(r))
+	o := g.owner.Load()
+	indexDelete(g.outEdges, o, r.FromID, outKey(r))
+	indexDelete(g.inEdges, o, r.ToID, inKey(r))
+}
+
+func (g *WorldGraph) putActor(a *abi.ActorRecord) {
+	g.actors.claim(g.owner.Load())
+	g.actors.set(a.ActorID, a)
 }
 
 func (g *WorldGraph) putScheduled(id string, ev *abi.ScheduledEvent) {
+	g.queue.claim(g.owner.Load())
 	if old := g.scheduled[id]; old != nil {
 		g.queue.delete(queueKey(old))
 		delete(g.scheduled, id)
@@ -120,7 +146,7 @@ func (g *WorldGraph) load(rec any) {
 	case *abi.Relation:
 		g.putRelation(&edge{abi.RelationID(r.FromID, r.RelType, r.ToID), r})
 	case *abi.ActorRecord:
-		g.actors.set(r.ActorID, r)
+		g.putActor(r)
 	case *abi.ScheduledEvent:
 		g.putScheduled(r.EventID, r)
 	case *abi.EngineState:
