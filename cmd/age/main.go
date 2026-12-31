@@ -24,9 +24,11 @@ import (
 const usage = `age runs deterministic simulations from cartridges.
 
   age run <cartridge_dir> --seed N [--db path | --memory-only] [--flush-every N]
-          [--checkpoint-every N] --actor <id>:<role>=<driver> ... [network flags]
+          [--checkpoint-every N] [--audit-mode zstd|full|off]
+          --actor <id>:<role>=<driver> ... [network flags]
   age resume <db> [--cartridge <dir>] [--actor <id>:<role>=<driver> ...]
-          [--flush-every N] [--checkpoint-every N] [network flags]
+          [--flush-every N] [--checkpoint-every N] [--audit-mode zstd|full|off]
+          [network flags]
   age replay --verify <db> [--from-checkpoint]
   age fork <db> --step N --out <new_db> [--note "..."]
   age inspect <db>
@@ -43,6 +45,10 @@ Network flags of run and resume:
   --mcp-dynamic-enums      put the legal choices of the moment in the tool schemas
   --require-rationale      refuse actions that do not say why
   --record-views           save every view an actor is shown
+
+--audit-mode says how the save file keeps the changes of each step: compressed
+(zstd, the default), as plain JSON (full) or not at all (off). The smaller file of
+off makes fork replay the inputs from the checkpoint before the step.
 
 run without --db saves to <cartridge>-<seed>.sqlite in the current directory.
 resume seats every actor as before, except those named by --actor. Tokens are not
@@ -140,6 +146,7 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	memory := fs.Bool("memory-only", false, "")
 	flush := fs.Int("flush-every", 1, "")
 	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
+	audit := fs.String("audit-mode", string(store.AuditZstd), "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
 	net := networkFlags(fs)
@@ -156,6 +163,8 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		return usagef("at least one --actor is required")
 	case *flush < 1:
 		return usagef("--flush-every must be at least 1")
+	case !store.AuditMode(*audit).Valid():
+		return usagef("--audit-mode must be zstd, full or off")
 	}
 	if err := net.check(seats); err != nil {
 		return err
@@ -176,7 +185,7 @@ func runCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		return err
 	}
 	defer net.close()
-	opts := engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, RecordViews: net.recordViews && !*memory}
+	opts := engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, AuditMode: store.AuditMode(*audit), RecordViews: net.recordViews && !*memory}
 	meta := store.Meta{WorldSeed: *seed}
 	var b store.Backend
 	if *memory {
@@ -277,6 +286,7 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	dir := fs.String("cartridge", "", "")
 	flush := fs.Int("flush-every", 1, "")
 	checkpoint := fs.Uint64("checkpoint-every", defaultCheckpointEvery, "")
+	audit := fs.String("audit-mode", string(store.AuditZstd), "")
 	var seats seatsFlag
 	fs.Var(&seats, "actor", "")
 	net := networkFlags(fs)
@@ -286,6 +296,9 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 	}
 	if *flush < 1 {
 		return usagef("--flush-every must be at least 1")
+	}
+	if !store.AuditMode(*audit).Valid() {
+		return usagef("--audit-mode must be zstd, full or off")
 	}
 	b, err := store.OpenSQLite(db, store.SQLiteOptions{})
 	if err != nil {
@@ -359,7 +372,7 @@ func resumeCmd(args []string, in io.Reader, out, errOut io.Writer) (err error) {
 		return err
 	}
 	defer net.close()
-	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, RecordViews: net.recordViews})
+	e, err := engine.Resume(b, starlark.Load, upgrade, engine.Options{FlushEvery: *flush, CheckpointEvery: *checkpoint, AuditMode: store.AuditMode(*audit), RecordViews: net.recordViews})
 	if err != nil {
 		return err
 	}
@@ -438,7 +451,7 @@ func forkCmd(args []string, _ io.Reader, out, _ io.Writer) error {
 	if err := os.MkdirAll(filepath.Dir(*to), 0o755); err != nil {
 		return err
 	}
-	if err := engine.ForkSQLite(db, *step, *to, *note, store.SQLiteOptions{}); err != nil {
+	if err := engine.ForkSQLite(db, starlark.Load, *step, *to, *note, store.SQLiteOptions{}); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "forked %s at step %d into %s\n", db, *step, *to)

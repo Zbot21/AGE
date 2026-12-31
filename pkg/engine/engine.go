@@ -54,6 +54,8 @@ type Options struct {
 	FlushEvery int
 	// RequestCache is how many settled request_id results stay in RAM.
 	RequestCache int
+	// AuditMode says how the audit log keeps mutations; empty means compressed.
+	AuditMode store.AuditMode
 	// RecordViews stores every view served to an actor in actor_views, and what
 	// RecordRead is told in actor_resource_reads.
 	RecordViews bool
@@ -191,6 +193,9 @@ func newEngine(b store.Backend, opts Options) (*Engine, error) {
 	meta, err := b.Meta()
 	if err != nil {
 		return nil, err
+	}
+	if !opts.AuditMode.Valid() {
+		return nil, fmt.Errorf("engine: unknown audit mode %q", opts.AuditMode)
 	}
 	if opts.RequestCache <= 0 {
 		opts.RequestCache = defaultRequestCache

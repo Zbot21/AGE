@@ -28,6 +28,12 @@ func Resume(b store.Backend, load Loader, upgrade *Cartridge, opts Options) (*En
 	}
 	current := versions[len(versions)-1]
 	st, err := b.LoadState()
+	if errors.Is(err, store.ErrNoDeltas) { // from a store that keeps no live tables
+		var last store.StepRow
+		if last, err = b.LastStep(); err == nil {
+			st, err = stateAt(b, load, last.Step)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -177,29 +183,82 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 	if err != nil {
 		return rep, err
 	}
+	var from *store.State
+	if opts.FromCheckpoint != nil {
+		if from, err = store.NearestCheckpoint(b, *opts.FromCheckpoint); err != nil {
+			return rep, err
+		}
+		if from == nil {
+			return rep, fmt.Errorf("engine: no checkpoint at or before step %d", *opts.FromCheckpoint)
+		}
+	}
+	_, rep, err = replay(b, versions, load, from, last.Step)
+	return rep, err
+}
+
+// stateAt rebuilds the state at step. A run recorded with AuditOff has no deltas
+// to rebuild it from, so there the input log is replayed from the nearest
+// checkpoint, or from step 0, checking every hash on the way.
+func stateAt(b store.Backend, load Loader, step uint64) (*store.State, error) {
+	st, err := store.Reconstruct(b, step)
+	if !errors.Is(err, store.ErrNoDeltas) {
+		return st, err
+	}
+	versions, err := b.Versions()
+	if err != nil {
+		return nil, err
+	}
+	from, err := store.NearestCheckpoint(b, step)
+	if err != nil {
+		return nil, err
+	}
+	// A version that did not commit any of the steps to replay does not matter.
+	for i, v := range versions {
+		replaced := from != nil && i+1 < len(versions) && versions[i+1].FromStep <= from.Row.Step
+		if replaced || (i > 0 && v.FromStep >= step) {
+			continue
+		}
+		cart, err := loadCartridge(load, v)
+		if err != nil {
+			return nil, err
+		}
+		if v.EngineVersion != EngineVersion || v.StarlarkVersion != cart.StarlarkVersion {
+			return nil, fmt.Errorf("engine: step %d can only be reached by a replay, as this run has no audit deltas (--audit-mode=off), but its steps after %d were recorded with engine %q and starlark %q, and this binary has %q and %q",
+				step, v.FromStep, v.EngineVersion, v.StarlarkVersion, EngineVersion, cart.StarlarkVersion)
+		}
+	}
+	e, _, err := replay(b, versions, load, from, step)
+	if err != nil {
+		return nil, err
+	}
+	return &store.State{Graph: e.graph, PromptVerbs: e.promptVerbs, Row: e.row}, nil
+}
+
+// replay re-executes the logged inputs up to and including step last, starting
+// after the state from, or at step 0 if that is nil. It checks every step and
+// every input settled on the way against the record.
+func replay(b store.Backend, versions []store.CartridgeVersion, load Loader, from *store.State, last uint64) (*Engine, VerifyReport, error) {
+	var rep VerifyReport
 	chk := &checker{src: b, expect: map[uint64]store.InputRow{}}
 	e, err := newEngine(chk, Options{})
 	if err != nil {
-		return rep, err
+		return nil, rep, err
 	}
+	err = e.replay(chk, &rep, b, versions, load, from, last)
+	return e, rep, err
+}
 
+func (e *Engine) replay(chk *checker, rep *VerifyReport, b store.Backend, versions []store.CartridgeVersion, load Loader, from *store.State, last uint64) error {
 	log := &logReader{b: b}
 	version := 0 // index into versions of the cartridge in effect
-	if opts.FromCheckpoint != nil {
-		st, err := store.NearestCheckpoint(b, *opts.FromCheckpoint)
-		if err != nil {
-			return rep, err
-		}
-		if st == nil {
-			return rep, fmt.Errorf("engine: no checkpoint at or before step %d", *opts.FromCheckpoint)
-		}
-		at := st.Row.Step
+	if from != nil {
+		at := from.Row.Step
 		var pending, conns []store.InputRow
 		arrival := uint64(0)
 		for {
 			row, err := log.peek()
 			if err != nil {
-				return rep, err
+				return err
 			}
 			if row == nil || row.Step > at {
 				break
@@ -219,19 +278,19 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 		}
 		cart, err := loadCartridge(load, versions[version])
 		if err != nil {
-			return rep, err
+			return err
 		}
 		if err := e.setCartridge(cart); err != nil {
-			return rep, err
+			return err
 		}
-		e.restore(st, pending, conns, arrival)
+		e.restore(from, pending, conns, arrival)
 		rep.FirstStep = at + 1
 	} else {
 		var actors []abi.ActorRecord
 		for {
 			row, err := log.peek()
 			if err != nil {
-				return rep, err
+				return err
 			}
 			if row == nil || row.Step > 0 {
 				break
@@ -242,10 +301,10 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 		}
 		cart, err := loadCartridge(load, versions[0])
 		if err != nil {
-			return rep, err
+			return err
 		}
 		if err := e.genesis(cart, actors); err != nil {
-			return rep, chk.explain(err)
+			return chk.explain(err)
 		}
 	}
 
@@ -264,75 +323,75 @@ func Verify(b store.Backend, load Loader, opts VerifyOptions) (VerifyReport, err
 	for {
 		row, err := log.peek()
 		if err != nil {
-			return rep, err
+			return err
 		}
-		if row == nil {
+		if row == nil || row.Step > last {
 			break
 		}
 		if err := runTo(row.Step - 1); err != nil {
-			return rep, err
+			return err
 		}
 		chk.expect[row.ArrivalSeq] = *row
 		e.arrival = row.ArrivalSeq - 1
 		switch {
 		case isUpgrade(row):
 			if version++; version >= len(versions) || versions[version].CartridgeHash != row.Args["cartridge_hash"].String {
-				return rep, &Divergence{row.Step, "a cartridge upgrade has no matching cartridge_versions row"}
+				return &Divergence{row.Step, "a cartridge upgrade has no matching cartridge_versions row"}
 			}
 			cart, err := loadCartridge(load, versions[version])
 			if err == nil {
 				err = e.upgrade(cart, row.Args["migrate"].Bool)
 			}
 			if err != nil {
-				return rep, chk.explain(err)
+				return chk.explain(err)
 			}
 		case row.Kind == store.KindAction || row.Kind == store.KindBotAction:
 			// Recorded default actions are consumed by the control that made them.
 			if row.Kind == store.KindAction && strings.HasPrefix(row.RequestID, reservedPrefix) {
-				return rep, &Divergence{row.Step, fmt.Sprintf("the recorded default action of actor %q was not made again", row.ActorID)}
+				return &Divergence{row.Step, fmt.Sprintf("the recorded default action of actor %q was not made again", row.ActorID)}
 			}
 			in := input{row: *row}
 			if err := e.admit(row.Kind, in.request()); err != nil {
-				return rep, chk.explain(err)
+				return chk.explain(err)
 			}
 		default:
 			_, defaults, err := e.admitControl(abi.ControlInput{ControlID: row.RequestID, Kind: row.Verb, ActorID: row.ActorID, Payload: row.Args}, "")
 			if err != nil {
-				return rep, chk.explain(err)
+				return chk.explain(err)
 			}
 			for i, in := range defaults {
 				rep.Inputs++
 				log.next()
 				got := &in.row
 				if row, err = log.peek(); err != nil {
-					return rep, err
+					return err
 				}
 				if row == nil || got.ArrivalSeq != row.ArrivalSeq || got.Kind != row.Kind || got.RequestID != row.RequestID ||
 					got.ActorID != row.ActorID || got.Verb != row.Verb || !abi.Map(got.Args).Equal(abi.Map(row.Args)) {
-					return rep, &Divergence{got.Step, fmt.Sprintf("default action %d of actor %q was not recorded like that", i+1, got.ActorID)}
+					return &Divergence{got.Step, fmt.Sprintf("default action %d of actor %q was not recorded like that", i+1, got.ActorID)}
 				}
 				chk.expect[row.ArrivalSeq] = *row
 			}
 		}
 		if e.arrival != row.ArrivalSeq {
-			return rep, &Divergence{row.Step, fmt.Sprintf("input %d was not logged again", row.ArrivalSeq)}
+			return &Divergence{row.Step, fmt.Sprintf("input %d was not logged again", row.ArrivalSeq)}
 		}
 		rep.Inputs++
 		log.next()
 	}
-	if err := runTo(last.Step); err != nil {
-		return rep, err
+	if err := runTo(last); err != nil {
+		return err
 	}
 	if err := e.flush(); err != nil {
-		return rep, chk.explain(err)
+		return chk.explain(err)
 	}
 	for _, row := range chk.expect {
-		if row.Status != store.StatusPending {
-			return rep, &Divergence{row.ResolvedStep, fmt.Sprintf("input %d was recorded as %s but is still pending", row.ArrivalSeq, row.Status)}
+		if row = row.AsOf(last); row.Status != store.StatusPending {
+			return &Divergence{row.ResolvedStep, fmt.Sprintf("input %d was recorded as %s but is still pending", row.ArrivalSeq, row.Status)}
 		}
 	}
-	rep.LastStep, rep.Steps = last.Step, chk.steps
-	return rep, nil
+	rep.LastStep, rep.Steps = last, chk.steps
+	return nil
 }
 
 // logReader streams the input log in chunks.
@@ -436,8 +495,9 @@ func (c *checker) explain(err error) error {
 
 // Fork copies a run up to and including step into dst, an empty backend with
 // the same Meta. Inputs that arrived after that step are left behind; inputs
-// that were still pending at it are pending again.
-func Fork(src store.Backend, step uint64, dst store.Backend) error {
+// that were still pending at it are pending again. load is needed only if src was
+// recorded with store.AuditOff.
+func Fork(src store.Backend, load Loader, step uint64, dst store.Backend) error {
 	if _, err := dst.LastStep(); !errors.Is(err, store.ErrNoSteps) {
 		return errors.Join(errors.New("engine: fork destination is not an empty save file"), err)
 	}
@@ -448,7 +508,7 @@ func Fork(src store.Backend, step uint64, dst store.Backend) error {
 	if step > last.Step {
 		return fmt.Errorf("engine: cannot fork at step %d: the run ends at step %d", step, last.Step)
 	}
-	st, err := store.Reconstruct(src, step)
+	st, err := stateAt(src, load, step)
 	if err != nil {
 		return err
 	}
@@ -543,7 +603,7 @@ func Fork(src store.Backend, step uint64, dst store.Backend) error {
 
 // ForkSQLite forks a save file into a new self-contained save file at out,
 // recording where it branched off and an optional note.
-func ForkSQLite(db string, step uint64, out, note string, opts store.SQLiteOptions) (err error) {
+func ForkSQLite(db string, load Loader, step uint64, out, note string, opts store.SQLiteOptions) (err error) {
 	from := opts
 	from.ReadOnly = true
 	src, err := store.OpenSQLite(db, from)
@@ -559,7 +619,7 @@ func ForkSQLite(db string, step uint64, out, note string, opts store.SQLiteOptio
 	if err != nil {
 		return err
 	}
-	err = errors.Join(Fork(src, step, dst), dst.Close())
+	err = errors.Join(Fork(src, load, step, dst), dst.Close())
 	if err != nil {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
 			os.Remove(out + suffix)

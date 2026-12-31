@@ -504,6 +504,48 @@ cartridge(name="t", version="1", check_gate=_gate, project_view=_view, init=init
 	}
 }
 
+// Step 0 is validated under the budget of init, and no later step is.
+func TestGenesisIsValidatedWithTheInitBudget(t *testing.T) {
+	src := `
+def init(ctx, world):
+    return [mut.create("e%d" % i, "x", {"n": i}) for i in range(N)]
+def step(ctx, world):
+    return [mut.add("e%d" % i, "n", 1) for i in range(TOUCH)]
+def validate(world, dirty):
+    for id in dirty.entity_ids:
+        if world.get_entity(id).get("n") < 0:
+            return id + " is negative"
+def gate_(world, pending, controls):
+    return gate.run("turn", 1)
+def view(ctx, world):
+    return lens.view()
+cartridge(name = "t", version = "1", check_gate = gate_, project_view = view, init = init, validate = validate,
+    on_step_end = [hook("step", step, step_kinds = ["turn"])], max_steps = MAX)
+`
+	load := func(n, touch, max int) engine.Cartridge {
+		return loadSrc(t, fmt.Sprintf("N, TOUCH, MAX = %d, %d, %d\n", n, touch, max)+src)
+	}
+	run := func(c engine.Cartridge) error {
+		mem := store.NewMem(store.Meta{WorldSeed: 1})
+		e, err := engine.New(mem, c, nil, engine.Options{AuditMode: store.AuditOff})
+		if err != nil {
+			return fmt.Errorf("step 0: %w", err)
+		}
+		if _, _, err = e.RunUntilBlocked(2); err == nil {
+			_, err = engine.Verify(mem, Load, engine.VerifyOptions{StarlarkVersion: Version})
+		}
+		return err
+	}
+	// Validating this many entities takes more than the 5M steps of any later call.
+	const many = 500_000
+	if err := run(load(many, 1, defaultMaxSteps)); err != nil {
+		t.Error(err)
+	}
+	if err := run(load(1000, 1000, 5000)); !errors.Is(err, ErrStepBudget) || strings.Contains(err.Error(), "step 0") {
+		t.Errorf("max_steps does not bind a later step: %v", err)
+	}
+}
+
 func TestStepBudgetOfWorldRules(t *testing.T) {
 	const tail = "cartridge(name='t', version='1', check_gate=_gate, project_view=_view, max_steps=100000, verbs=[verb('go', go, roles=['player'])], "
 	go1 := "def go(ctx, world, args):\n    return None\n"

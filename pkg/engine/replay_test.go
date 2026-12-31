@@ -112,7 +112,7 @@ func TestReplayVersionFork(t *testing.T) {
 	upgraded := mustVersions(t, db)[1].FromStep
 	for _, n := range []uint64{0, 1, 99, 100, 257, upgraded - 1, upgraded, upgraded + 1, upgraded + 2, last} {
 		out := filepath.Join(t.TempDir(), "fork.sqlite")
-		if err := ForkSQLite(path, n, out, "what if", store.SQLiteOptions{}); err != nil {
+		if err := ForkSQLite(path, nil, n, out, "what if", store.SQLiteOptions{}); err != nil {
 			t.Fatalf("fork at %d: %v", n, err)
 		}
 		fork := openDB(t, out, store.SQLiteOptions{})
@@ -146,7 +146,7 @@ func TestReplayVersionFork(t *testing.T) {
 			t.Fatalf("fork at %d: %+v", n, rep)
 		}
 	}
-	if err := Fork(db, last+1, store.NewMem(store.Meta{})); err == nil {
+	if err := Fork(db, nil, last+1, store.NewMem(store.Meta{})); err == nil {
 		t.Fatal("forked past the end of the run")
 	}
 }
@@ -166,14 +166,22 @@ func mustVersions(t testing.TB, b store.Backend) []store.CartridgeVersion {
 }
 
 // TestModesAgree plays the same inputs through SQLite, memory-only and grouped
-// flushing, and expects identical logs; memory-only runs verify and fork too.
+// flushing, with every audit mode, and expects identical logs; memory-only runs verify and fork too.
 func TestModesAgree(t *testing.T) {
 	var logs [][]store.StepRow
-	for _, mode := range []string{"sqlite", "memory", "flush8"} {
+	for _, mode := range []string{"sqlite", "memory", "flush8", "full", "off", "off, no checkpoints", "memory, off"} {
 		var b store.Backend = store.NewMem(store.Meta{WorldSeed: 42})
 		opts := Options{CheckpointEvery: 50}
-		if mode != "memory" {
-			b, _ = createDB(t, store.SQLiteOptions{})
+		switch {
+		case mode == "full":
+			opts.AuditMode = store.AuditFull
+		case mode == "off, no checkpoints":
+			opts = Options{AuditMode: store.AuditOff}
+		case strings.HasSuffix(mode, "off"):
+			opts.AuditMode = store.AuditOff
+		}
+		if !strings.HasPrefix(mode, "memory") {
+			b, _ = createDB(t, store.SQLiteOptions{AuditChunk: 20}) // most batches take several chunks
 		}
 		if mode == "flush8" {
 			opts.FlushEvery = 8
@@ -187,19 +195,28 @@ func TestModesAgree(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustVerify(t, b, nil)
-		mustVerify(t, b, u(120))
+		if opts.CheckpointEvery > 0 {
+			mustVerify(t, b, u(120))
+		}
 		fork := store.NewMem(store.Meta{WorldSeed: 42})
-		if err := Fork(b, 77, fork); err != nil {
-			t.Fatal(err)
+		if err := Fork(b, nil, 77, fork); (err != nil) != (opts.AuditMode == store.AuditOff) {
+			t.Fatalf("%s: fork without a loader: %v", mode, err)
+		} else if err != nil {
+			fork = store.NewMem(store.Meta{WorldSeed: 42})
+			if err := Fork(b, loadDuel, 77, fork); err != nil {
+				t.Fatalf("%s: %v", mode, err)
+			}
 		}
 		if rep := mustVerify(t, fork, nil); rep.LastStep != 77 {
 			t.Fatalf("%s fork: %+v", mode, rep)
 		}
 		rows, _ := b.Steps(0, 1000)
-		logs = append(logs, rows)
-	}
-	if !reflect.DeepEqual(logs[0], logs[1]) || !reflect.DeepEqual(logs[0], logs[2]) {
-		t.Fatal("persistence mode changed the outcome")
+		if logs = append(logs, rows); !reflect.DeepEqual(logs[0], rows) {
+			t.Fatalf("persistence mode %q changed the outcome", mode)
+		}
+		if _, err := Resume(fork, loadDuel, nil, opts); err != nil { // compares the state with its hash
+			t.Errorf("%s: resuming the fork: %v", mode, err)
+		}
 	}
 }
 
@@ -344,7 +361,8 @@ func TestUpgradeChecks(t *testing.T) {
 func TestReplayManySeeds(t *testing.T) {
 	for seed := range uint64(25) {
 		b := store.NewMem(store.Meta{WorldSeed: seed})
-		opts := Options{CheckpointEvery: 7, RequestCache: 1 + int(seed), FlushEvery: int(seed % 5)}
+		opts := Options{CheckpointEvery: 7, RequestCache: 1 + int(seed), FlushEvery: int(seed % 5),
+			AuditMode: []store.AuditMode{store.AuditZstd, store.AuditOff, store.AuditFull}[seed%3]}
 		e, err := New(b, duel(t, duelBundle), trio, opts)
 		if err != nil {
 			t.Fatal(err)
@@ -370,7 +388,7 @@ func TestReplayManySeeds(t *testing.T) {
 		for n := range last + 1 {
 			mustVerify(t, b, u(n))
 			fork := store.NewMem(store.Meta{WorldSeed: seed})
-			if err := Fork(b, n, fork); err != nil {
+			if err := Fork(b, loadDuel, n, fork); err != nil {
 				t.Fatalf("seed %d fork at %d: %v", seed, n, err)
 			}
 			mustVerify(t, fork, nil)

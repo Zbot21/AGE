@@ -12,7 +12,7 @@ import (
 )
 
 func (e *Engine) committedWorld() *world {
-	return &world{store.NewOverlay(e.graph), e.row.Step, e.row.Time, e.row.StepKind, e.connected}
+	return &world{ov: store.NewOverlay(e.graph), step: e.row.Step, time: e.row.Time, kind: e.row.StepKind, connected: e.connected}
 }
 
 func (e *Engine) project(actorID, role string, w *world) (abi.StateSnapshot, error) {

@@ -111,7 +111,9 @@ func (e *Engine) newRun(kind string, next uint64) *run {
 	return &run{e: e, ov: ov, step: e.row.Step, next: next, time: e.row.Time, startTime: e.row.Time, kind: kind, startSeq: ov.ScheduledSeq()}
 }
 
-func (r *run) world() *world { return &world{r.ov, r.step, r.time, r.kind, r.e.connected} }
+func (r *run) world() *world {
+	return &world{ov: r.ov, step: r.step, time: r.time, kind: r.kind, connected: r.e.connected, genesis: !r.e.started}
+}
 
 func (r *run) seed(phase, key string) uint64 { return subSeed(r.e.seed, r.step, phase, key) }
 
@@ -561,6 +563,13 @@ func (r *run) finish() error {
 	}
 	row := store.StepRow{Step: r.next, Time: r.time, StepKind: r.kind, StateHash: e.hasher.Root(r.time), EventsHash: store.EventsHash(events)}
 	c := &store.Commit{Step: &row, Changes: changes, PromptVerbs: verbs, Events: r.events}
+	c.AuditMode = e.opts.AuditMode
+	if c.AuditMode == store.AuditOff {
+		for i := range r.audit {
+			a := &r.audit[i]
+			a.Omitted, a.Mutations = len(a.Mutations) > 0, nil
+		}
+	}
 	c.Audit = append(r.audit, store.AuditRow{Step: r.next, Kind: store.AuditEngine,
 		Detail: string(mustJSON(store.EngineDetail{Engine: eng, PromptVerbs: verbs}))})
 

@@ -123,6 +123,7 @@ type AuditRow struct {
 	BatchID   string
 	ActorID   string
 	Mutations []abi.Mutation
+	Omitted   bool // there were mutations, but AuditOff kept them out of the log
 	Events    []EventRef
 	Detail    string
 }
@@ -196,6 +197,7 @@ type Commit struct {
 	Inputs      []InputRow // new rows, or updates to rows with the same ArrivalSeq
 	Events      []EventRow
 	Audit       []AuditRow
+	AuditMode   AuditMode // how Audit is stored; AuditOff also needs the rows to be Omitted
 	Versions    []CartridgeVersion
 	Checkpoint  *Checkpoint
 	Views       []ViewRow // observer metadata, ignored by --memory-only
@@ -367,7 +369,8 @@ func (st *State) checkRow(b Backend, step uint64) error {
 const deltaChunk = 1000
 
 // Reconstruct restores the state at step from the nearest checkpoint (or an
-// empty world) plus the logged delta mutations, and checks its state hash.
+// empty world) plus the logged delta mutations, and checks its state hash. It
+// fails with ErrNoDeltas if they were not all logged.
 func Reconstruct(b Backend, step uint64) (*State, error) {
 	st, err := NearestCheckpoint(b, step)
 	if err != nil {
@@ -400,6 +403,9 @@ func (st *State) replayDeltas(rows []AuditRow) error {
 			rows = rows[1:]
 			switch r.Kind {
 			case AuditBatch:
+				if r.Omitted {
+					return fmt.Errorf("%w at step %d", ErrNoDeltas, step)
+				}
 				if err := ov.Apply(r.Mutations); err != nil {
 					return fmt.Errorf("store: replaying step %d batch %q: %w", step, r.BatchID, err)
 				}

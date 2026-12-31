@@ -95,6 +95,49 @@ func TestRunReplayInspectFork(t *testing.T) {
 	wantText(t, age(t, 1, "", "fork", db, "--step", "1", "--out", fork), "exist")
 }
 
+func TestAuditModes(t *testing.T) {
+	dir := t.TempDir()
+	var want, wantFork string
+	for _, mode := range []string{"", "zstd", "full", "off", "off, without checkpoints"} {
+		db := filepath.Join(dir, "m"+mode+".db")
+		args := runArgs("--seed", "42", "--db", db, "--checkpoint-every", "3")
+		name, _, none := strings.Cut(mode, ",")
+		if none {
+			args[len(args)-1] = "0"
+		}
+		if name != "" {
+			args = append(args, "--audit-mode="+name)
+		}
+		out := hashes(age(t, 0, "", append(args, bots...)...))
+		wantText(t, age(t, 0, "", "replay", "--verify", db), "every state_hash")
+		fork := db + ".fork"
+		age(t, 0, "", "fork", db, "--step", "5", "--out", fork)
+		at := hashes(age(t, 0, "", "inspect", fork))
+		age(t, 0, "", "replay", "--verify", fork)
+		if end := hashes(age(t, 0, "", "resume", fork, "--audit-mode", "off")); end != out {
+			t.Errorf("%q: the fork ended as\n%s\nnot\n%s", mode, end, out)
+		}
+		age(t, 0, "", "replay", "--verify", fork)
+		age(t, 0, "", "fork", fork, "--step", "7", "--out", fork+"2") // half with deltas, half without
+		if want == "" {
+			want, wantFork = out, at
+		}
+		if out != want || at != wantFork || out == "" || at == "" {
+			t.Errorf("%q: hashes\n%s\n%s\nnot\n%s\n%s", mode, out, at, want, wantFork)
+		}
+		s, err := sql.Open("sqlite", db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var typ string
+		var size int
+		err = s.QueryRow(`SELECT typeof(mutations), SUM(length(mutations)) FROM engine_audit_log WHERE mutations IS NOT NULL`).Scan(&typ, &size)
+		if s.Close(); err != nil || (typ == "blob") != (name == "" || name == "zstd") || (size == 0) != (name == "off") {
+			t.Errorf("%q: %d bytes of %s, %v", mode, size, typ, err)
+		}
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -109,6 +152,7 @@ func TestUsageErrors(t *testing.T) {
 		{runArgs("--seed", "1", "--actor", "p1:player=llm"), "unknown driver"},
 		{runArgs("--seed", "-1", "--actor", "p1:player=cli"), "invalid value"},
 		{runArgs("--seed", "1", "--flush-every", "0", "--actor", "p1:player=cli"), "at least 1"},
+		{runArgs("--seed", "1", "--audit-mode", "gzip", "--actor", "p1:player=cli"), "zstd, full or off"},
 		{runArgs("more", "--seed", "1", "--actor", "p1:player=cli"), "exactly one"},
 		{[]string{"replay", "x.db"}, "needs --verify"},
 		{[]string{"fork", "x.db", "--out", "y"}, "needs --step and --out"},

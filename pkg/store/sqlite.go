@@ -67,7 +67,7 @@ CREATE TABLE chronicle_events (
 CREATE INDEX chronicle_events_salience ON chronicle_events (salience DESC, step ASC);
 CREATE INDEX chronicle_events_step ON chronicle_events (step);
 CREATE TABLE chronicle_scopes (scope TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (scope, seq)) WITHOUT ROWID;
-` + observerSchema
+` + observerSchema + auditSchema
 
 // observerSchema holds what --record-views writes, and an index for repeated
 // controls. It is also run on opening a save file made before they existed.
@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS actor_resource_reads (
 CREATE INDEX IF NOT EXISTS input_log_control ON input_log (actor_id, request_id) WHERE request_id <> '' AND kind = 'control';
 `
 
-// The codecs of actor_views.snapshot_zstd. Both are safe for concurrent use.
+// The codecs of views and audit mutations. Both are safe for concurrent use.
 var (
 	zstdEncoder = sync.OnceValue(func() *zstd.Encoder { return must(zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))) })
 	zstdDecoder = sync.OnceValue(func() *zstd.Decoder { return must(zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))) })
@@ -104,6 +104,9 @@ type SQLiteOptions struct {
 	Synchronous string
 	// ReadOnly refuses every write to the save file.
 	ReadOnly bool
+	// AuditChunk is how many bytes of JSON one chunk of audit mutations holds
+	// before the next begins; 0 means 16 MiB.
+	AuditChunk int
 }
 
 // SQLite is a save file in WAL mode.
@@ -113,6 +116,8 @@ type SQLite struct {
 	filter requestFilter
 	buf    []byte
 	ro     bool
+
+	auditChunk int
 }
 
 // CreateSQLite makes a new save file. The path must not already exist.
@@ -160,7 +165,7 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 		err = fmt.Errorf("store: save file uses hash version %q, this binary uses %q", m.HashVersion, HashVersion)
 	}
 	if err == nil && !opts.ReadOnly {
-		_, err = s.db.Exec(observerSchema)
+		_, err = s.db.Exec(observerSchema + auditSchema)
 	}
 	if err == nil {
 		err = s.loadFilter()
@@ -175,6 +180,9 @@ func OpenSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 func openSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 	if opts.Driver == "" {
 		opts.Driver = "sqlite"
+	}
+	if opts.AuditChunk <= 0 {
+		opts.AuditChunk = defaultAuditChunk
 	}
 	if opts.Synchronous == "" {
 		opts.Synchronous = "NORMAL"
@@ -199,7 +207,7 @@ func openSQLite(path string, opts SQLiteOptions) (*SQLite, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: opening %s: %w", path, err)
 	}
-	return &SQLite{db: db, stmts: map[string]*sql.Stmt{}, ro: opts.ReadOnly}, nil
+	return &SQLite{db: db, stmts: map[string]*sql.Stmt{}, ro: opts.ReadOnly, auditChunk: opts.AuditChunk}, nil
 }
 
 // Close stores the request filter and closes the file.
@@ -315,16 +323,7 @@ func (w *writer) commit(c *Commit) {
 		}
 	}
 	for i := range c.Audit {
-		r := &c.Audit[i]
-		var muts, evs any
-		if len(r.Mutations) > 0 {
-			muts = w.json(r.Mutations)
-		}
-		if len(r.Events) > 0 {
-			evs = w.json(r.Events)
-		}
-		w.exec(`INSERT INTO engine_audit_log (step, kind, batch_id, actor_id, mutations, events, detail)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, int64(r.Step), r.Kind, r.BatchID, r.ActorID, muts, evs, r.Detail)
+		w.audit(&c.Audit[i], c.AuditMode)
 	}
 	for i := range c.Views {
 		v := &c.Views[i]
@@ -559,25 +558,6 @@ func (s *SQLite) FindControl(actorID, controlID string) (InputRow, bool, error) 
 	return rows[0], true, nil
 }
 
-func (s *SQLite) Audit(from, to uint64) ([]AuditRow, error) {
-	return query(s, func(r *sql.Rows) (v AuditRow, err error) {
-		var muts, evs sql.NullString
-		if err = r.Scan(asInt(&v.Step), &v.Kind, &v.BatchID, &v.ActorID, &muts, &evs, &v.Detail); err != nil {
-			return v, err
-		}
-		if muts.Valid {
-			if err = json.Unmarshal([]byte(muts.String), &v.Mutations); err != nil {
-				return v, err
-			}
-		}
-		if evs.Valid {
-			err = json.Unmarshal([]byte(evs.String), &v.Events)
-		}
-		return v, err
-	}, `SELECT step, kind, batch_id, actor_id, mutations, events, detail FROM engine_audit_log
-		WHERE step BETWEEN ? AND ? ORDER BY step, audit_seq`, int64(from), int64(to))
-}
-
 func scanEvent(r *sql.Rows) (v EventRow, err error) {
 	var vis string
 	var causes sql.NullString
@@ -680,8 +660,7 @@ func (s *SQLite) VisibleEvents(scopes, types []string, after uint64, limit int) 
 // observed reads one of the observer tables, which a save file opened read-only
 // may still lack.
 func observed[T any](s *SQLite, table string, scan func(*sql.Rows) (T, error), from, to uint64) ([]T, error) {
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil || n == 0 {
+	if has, err := s.hasTable(table); err != nil || !has {
 		return nil, err
 	}
 	return query(s, scan, `SELECT * FROM `+table+` WHERE step BETWEEN ? AND ? ORDER BY rowid`, int64(from), int64(to))

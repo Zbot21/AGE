@@ -15,6 +15,7 @@ type world struct {
 	step, time uint64
 	kind       string
 	connected  []string
+	genesis    bool // step 0 is being made
 }
 
 func (w *world) Step() uint64                             { return w.step }
@@ -30,7 +31,12 @@ func (w *world) InEdges(toID, relType string) []abi.Relation { return w.ov.InEdg
 func (w *world) Actors() []abi.ActorRecord                   { return w.ov.Actors() }
 func (w *world) ConnectedActors() []string                   { return slices.Clone(w.connected) }
 func (w *world) NextScheduledTime() (uint64, bool)           { return w.ov.NextScheduledTime() }
-func (w *world) ScheduledEvents() []abi.ScheduledEvent       { return w.ov.ScheduledEvents() }
+
+// Genesis reports whether this is the world of step 0 before it is committed.
+// Validating that takes work in proportion to the world, not to a step's changes.
+func (w *world) Genesis() bool { return w.genesis }
+
+func (w *world) ScheduledEvents() []abi.ScheduledEvent { return w.ov.ScheduledEvents() }
 
 // execWorld is the world given to verbs and hooks. Only it can allocate IDs.
 type execWorld struct {

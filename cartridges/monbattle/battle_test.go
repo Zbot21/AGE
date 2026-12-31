@@ -308,7 +308,7 @@ func TestRefereedMatches(t *testing.T) {
 
 		out := filepath.Join(t.TempDir(), "fork.db")
 		at := end.Step / 2
-		if err := engine.ForkSQLite(m.db, at, out, "what if", store.SQLiteOptions{}); err != nil {
+		if err := engine.ForkSQLite(m.db, starlark.Load, at, out, "what if", store.SQLiteOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		b, err := store.OpenSQLite(out, store.SQLiteOptions{})

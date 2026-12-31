@@ -249,7 +249,11 @@ func (r *Runtime) ValidateInvariants(w abi.WorldReadOnly, dirty abi.DirtySet) (b
 	if r.validate == nil {
 		return true, "", nil
 	}
-	v, err := call(r.validate, r.maxSteps, nil, record{worldKind, w}, record{dirtyKind, &dirty})
+	budget := r.maxSteps
+	if g, ok := w.(interface{ Genesis() bool }); ok && g.Genesis() {
+		budget = r.initMaxSteps // every record init made is dirty
+	}
+	v, err := call(r.validate, budget, nil, record{worldKind, w}, record{dirtyKind, &dirty})
 	if err != nil {
 		return false, "", err
 	}

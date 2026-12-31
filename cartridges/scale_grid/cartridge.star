@@ -3,6 +3,7 @@
 
 TILES = config.get("tiles", 1000)
 FORAGERS = config.get("foragers", 100)
+MAX_STEPS = config.get("max_steps", 5000000) # Starlark steps one call may take
 FOOD, BITE, REGROW_TIME = 20, 3, 5
 
 def tile_id(i):
@@ -73,5 +74,6 @@ cartridge(
     project_view = project_view,
     validate = validate,
     hooks = [hook("regrow", regrow)],
+    max_steps = MAX_STEPS,
     on_step_end = [hook("forage", forage, step_kinds = ["turn"])],
 )

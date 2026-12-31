@@ -100,7 +100,7 @@ func TestRecordedViewMatchesTheAction(t *testing.T) {
 	}
 	look("p1")
 	out := path + "-fork"
-	if err := ForkSQLite(path, 0, out, "", store.SQLiteOptions{}); err != nil {
+	if err := ForkSQLite(path, nil, 0, out, "", store.SQLiteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	forked := openDB(t, out, store.SQLiteOptions{})
