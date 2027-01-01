@@ -407,46 +407,6 @@ func TestDiffRuleSwap(t *testing.T) {
 	has(t, md, "- Rules: monbattle 1.0.0", "Last step in common: 5")
 }
 
-// Replacement steps move the numbers of the turns after them, not their places.
-func TestPairs(t *testing.T) {
-	line := func(kinds ...string) (out []tick) {
-		seen := map[string]int{}
-		for i, k := range kinds {
-			out = append(out, tick{step: uint64(i), kind: k, index: seen[k]})
-			seen[k]++
-		}
-		return out
-	}
-	show := func(ps []pair) string {
-		var out []string
-		for _, p := range ps {
-			a, b := "-", "-"
-			if p.a != nil {
-				a = fmt.Sprint(p.a.kind, p.a.index)
-			}
-			if p.b != nil {
-				b = fmt.Sprint(p.b.kind, p.b.index)
-			}
-			out = append(out, a+"|"+b)
-		}
-		return strings.Join(out, " ")
-	}
-	for _, c := range []struct {
-		a, b []tick
-		want string
-	}{
-		{line("t", "r", "t"), line("t", "t"), "t0|t0 r0|- t1|t1"},
-		{line("t"), line("r", "t", "s"), "-|r0 t0|t0 -|s0"},
-		{line("a", "b"), line("b", "x", "a"), "a0|a0 b0|b0 -|x0"},
-		{line("a"), nil, "a0|-"},
-		{nil, line("a"), "-|a0"},
-	} {
-		if got := show(pairs(c.a, c.b)); got != c.want && got != "-|x0 a0|a0 b0|b0" {
-			t.Errorf("got %s, want %s", got, c.want)
-		}
-	}
-}
-
 func TestTextIsHarmless(t *testing.T) {
 	for in, want := range map[string]string{"a`b": "`` a`b ``", "": "`  `", "x": "`x`", "```": "```` ``` ````"} {
 		if got := code(in); got != want {

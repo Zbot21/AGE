@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"slices"
 	"strings"
 
@@ -36,7 +35,7 @@ type (
 		ForkStep      uint64      `json:"fork_step"` // the last step in common
 		ForkNote      *string     `json:"fork_note"`
 		Lineage       string      `json:"lineage"` // "parent_run_id" or "state_hash": how that is known
-		Causes        []forkCause `json:"fork_causes"`
+		Causes        []ForkCause `json:"fork_causes"`
 		SameOutcome   bool        `json:"same_outcome"`
 	}
 	diffRun struct {
@@ -45,8 +44,8 @@ type (
 		TotalTime uint64        `json:"total_time"`
 		Outcome   outcomeRecord `json:"outcome"`
 	}
-	// forkCause is a recorded difference in what drove the two runs after the fork.
-	forkCause struct {
+	// ForkCause is a recorded difference in what drove the two runs after the fork.
+	ForkCause struct {
 		Kind    string    `json:"kind"`               // "model_swap" or "rule_swap"
 		ActorID string    `json:"actor_id,omitempty"` // of a model_swap
 		Base    []string  `json:"base"`               // model IDs, or cartridge hashes, one after another
@@ -109,48 +108,44 @@ func diff(base, fork *archive.Reader, opts *DiffOptions, out diffSink) error {
 	if err := out.begin(m); err != nil {
 		return err
 	}
-	a, b := &timeline{r: base, next: m.ForkStep + 1}, &timeline{r: fork, next: m.ForkStep + 1}
 	shown := 0
-	for {
-		at, more, err := earliest(a, b)
-		if err != nil || !more {
-			return err
-		}
-		left, err := a.group(at)
-		if err != nil {
-			return err
-		}
-		right, err := b.group(at)
-		if err != nil {
-			return err
-		}
-		for _, p := range pairs(left, right) {
-			salient := p.salience() >= opts.MinSalience
-			if shown >= afterFork && !salient {
-				continue
+	return archive.Align(base, fork, m.ForkStep+1, func(p archive.TickPair) error {
+		most := int64(-1)
+		s := diffStep{RecordType: "diff_step"}
+		for _, t := range []*archive.Tick{p.A, p.B} {
+			if t != nil {
+				most = max(most, t.MaxSalience)
+				s.Time, s.StepKind, s.Index = t.Time, t.StepKind, t.Index
 			}
-			shown++
-			s := diffStep{RecordType: "diff_step", Time: at}
-			if p.a != nil {
-				s.StepKind, s.Index = p.a.kind, p.a.index
-				if s.Base, err = side(base, p.a.step, opts); err != nil {
-					return err
-				}
-			}
-			if p.b != nil {
-				s.StepKind, s.Index = p.b.kind, p.b.index
-				if s.Fork, err = side(fork, p.b.step, opts); err != nil {
-					return err
-				}
-			}
-			if err := out.step(&s); err != nil {
+		}
+		if shown >= afterFork && most < opts.MinSalience {
+			return nil
+		}
+		shown++
+		var err error
+		if p.A != nil {
+			if s.Base, err = side(base, p.A.Step, opts); err != nil {
 				return err
 			}
 		}
-	}
+		if p.B != nil {
+			if s.Fork, err = side(fork, p.B.Step, opts); err != nil {
+				return err
+			}
+		}
+		return out.step(&s)
+	})
 }
 
 // ---- lineage and causes ----
+
+// Comparison is what two runs have in common and what sets them apart, as in the
+// "diff_meta" record.
+type Comparison = diffMeta
+
+// Compare finds the last common step of a run and a fork of it, how they ended and
+// what was changed.
+func Compare(base, fork *archive.Reader) (*Comparison, error) { return compare(base, fork) }
 
 func compare(base, fork *archive.Reader) (*diffMeta, error) {
 	a, err := base.Meta()
@@ -161,7 +156,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &diffMeta{RecordType: "diff_meta", SchemaVersion: diffVersion, Causes: []forkCause{}}
+	m := &diffMeta{RecordType: "diff_meta", SchemaVersion: diffVersion, Causes: []ForkCause{}}
 	if a.RunID != "" && b.ParentRunID == a.RunID && b.ForkStep != nil {
 		m.Lineage, m.ForkStep, m.ForkNote = "parent_run_id", *b.ForkStep, optional(b.ForkNote)
 		x, err := base.Steps(m.ForkStep, m.ForkStep)
@@ -194,7 +189,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 	m.SameOutcome = m.Base.Outcome == m.Fork.Outcome
 
 	if x, y := rulesAfter(&a, m.ForkStep), rulesAfter(&b, m.ForkStep); !slices.Equal(x.hashes, y.hashes) {
-		m.Causes = append(m.Causes, forkCause{Kind: "rule_swap", Base: x.hashes, Fork: y.hashes, Names: [2]string{x.names, y.names}})
+		m.Causes = append(m.Causes, ForkCause{Kind: "rule_swap", Base: x.hashes, Fork: y.hashes, Names: [2]string{x.names, y.names}})
 	}
 	for _, x := range a.Actors {
 		i := slices.IndexFunc(b.Actors, func(y archive.Actor) bool { return y.ActorID == x.ActorID })
@@ -203,7 +198,7 @@ func compare(base, fork *archive.Reader) (*diffMeta, error) {
 		}
 		before, after := modelsAfter(&x, m.ForkStep), modelsAfter(&b.Actors[i], m.ForkStep)
 		if len(before) > 0 && len(after) > 0 && !slices.Equal(before, after) {
-			m.Causes = append(m.Causes, forkCause{Kind: "model_swap", ActorID: x.ActorID, Base: before, Fork: after})
+			m.Causes = append(m.Causes, ForkCause{Kind: "model_swap", ActorID: x.ActorID, Base: before, Fork: after})
 		}
 	}
 	return m, nil
@@ -262,112 +257,6 @@ func modelsAfter(a *archive.Actor, step uint64) (out []string) {
 			out = append(out, m.ModelID)
 		}
 	}
-	return out
-}
-
-// ---- alignment ----
-
-type tick struct {
-	step     uint64
-	kind     string
-	index    int
-	salience int64
-}
-
-// timeline reads the steps of a run in order of time.
-type timeline struct {
-	r    *archive.Reader
-	next uint64
-	page []archive.TimelineBucket
-	done bool
-}
-
-func (t *timeline) peek() (*archive.TimelineBucket, error) {
-	if len(t.page) == 0 && !t.done {
-		const n = 1000 // and as many buckets, so each is one step
-		page, err := t.r.TimelineBuckets(t.next, t.next+n-1, n)
-		if err != nil {
-			return nil, err
-		}
-		t.page, t.next, t.done = page, t.next+uint64(len(page)), len(page) < n
-	}
-	if len(t.page) == 0 {
-		return nil, nil
-	}
-	return &t.page[0], nil
-}
-
-func earliest(a, b *timeline) (time uint64, more bool, err error) {
-	time = math.MaxUint64
-	for _, t := range []*timeline{a, b} {
-		s, err := t.peek()
-		if err != nil {
-			return 0, false, err
-		}
-		if s != nil {
-			time, more = min(time, s.FromTime), true
-		}
-	}
-	return time, more, nil
-}
-
-// group takes the steps of one time.
-func (t *timeline) group(time uint64) (out []tick, err error) {
-	seen := map[string]int{}
-	for {
-		s, err := t.peek()
-		if err != nil || s == nil || s.FromTime != time {
-			return out, err
-		}
-		out = append(out, tick{s.FromStep, s.StepKind, seen[s.StepKind], s.MaxSalience})
-		seen[s.StepKind]++
-		t.page = t.page[1:]
-	}
-}
-
-type pair struct{ a, b *tick }
-
-func (p pair) salience() int64 {
-	most := int64(-1)
-	for _, t := range []*tick{p.a, p.b} {
-		if t != nil {
-			most = max(most, t.salience)
-		}
-	}
-	return most
-}
-
-// pairs matches steps of one time by kind and index. Both runs keep their order,
-// and pairs that crossed come where the first run has them.
-func pairs(a, b []tick) (out []pair) {
-	type key struct {
-		kind  string
-		index int
-	}
-	of := map[key]*tick{}
-	for i := range b {
-		of[key{b[i].kind, b[i].index}] = &b[i]
-	}
-	inA := map[key]bool{}
-	for _, t := range a {
-		inA[key{t.kind, t.index}] = true
-	}
-	j := 0
-	alone := func(until *tick) { // the steps of b before until that a does not have
-		for ; j < len(b) && &b[j] != until; j++ {
-			if !inA[key{b[j].kind, b[j].index}] {
-				out = append(out, pair{nil, &b[j]})
-			}
-		}
-	}
-	for i := range a {
-		partner := of[key{a[i].kind, a[i].index}]
-		if partner != nil && partner.step >= b[min(j, len(b)-1)].step {
-			alone(partner)
-		}
-		out = append(out, pair{&a[i], partner})
-	}
-	alone(nil)
 	return out
 }
 

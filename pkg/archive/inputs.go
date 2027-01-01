@@ -175,8 +175,9 @@ func (r *Reader) inputsOf(step uint64) ([]store.InputRow, error) {
 		return nil, err
 	}
 	var out []store.InputRow
-	for after := first - 1; ; after = out[len(out)-1].ArrivalSeq {
-		rows, err := r.b.InputsAfter(after, 500)
+	// Most steps have few.
+	for after, page := first-1, 16; ; after, page = out[len(out)-1].ArrivalSeq, min(page*4, 1000) {
+		rows, err := r.b.InputsAfter(after, page)
 		if err != nil {
 			return nil, err
 		}

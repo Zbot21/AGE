@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -43,7 +44,7 @@ const (
 func (r *Reader) VerifyView(a *store.InputRow, reconstruct bool) (ViewStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stored, sound, err := r.storedView(a.BasisStep, a.ActorID)
+	stored, _, sound, err := r.storedView(a.BasisStep, a.ActorID)
 	if err != nil {
 		return "", err
 	}
@@ -64,40 +65,36 @@ func (r *Reader) VerifyView(a *store.InputRow, reconstruct bool) (ViewStatus, er
 
 var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) { return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1)) })
 
-// storedView returns the hash of the view kept for a step and actor, or nil, and
+// storedView returns the view kept for a step and actor with its hash, or nil, and
 // whether the view really has that hash.
-func (r *Reader) storedView(step uint64, actorID string) (hash []byte, sound bool, err error) {
+func (r *Reader) storedView(step uint64, actorID string) (hash, body []byte, sound bool, err error) {
 	if has, err := r.hasTable("actor_views"); err != nil || !has {
-		return nil, true, err
+		return nil, nil, true, err
 	}
 	var packed []byte
 	err = r.db.QueryRow(`SELECT view_hash, snapshot_zstd FROM actor_views WHERE step = ? AND actor_id = ?`, int64(clamp(step)), actorID).Scan(&hash, &packed)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	dec, err := zstdDecoder()
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
-	body, err := dec.DecodeAll(packed, nil)
-	if err != nil {
-		return hash, false, nil
+	if body, err = dec.DecodeAll(packed, nil); err != nil {
+		return hash, nil, false, nil
 	}
 	sum := sha256.Sum256(body)
-	return hash, bytes.Equal(sum[:], hash), nil
+	return hash, body, bytes.Equal(sum[:], hash), nil
 }
 
 // What bounds the search for a view: how many of the moments between two steps
 // are tried for one action, at either end of those it could have seen.
 const momentsTried = 128
 
-// reconstruct looks for the moment at which the actor was served its view. While
-// step S was the last one, the engine was in the state after S with the inputs that
-// had arrived by then: always the first few, in order of arrival, of those that the
-// log has for step S+1. So there is no need to try other combinations.
+// reconstruct tells whether the view of an action can be had again.
 func (r *Reader) reconstruct(a *store.InputRow) (ViewStatus, error) {
 	last, err := r.b.LastStep()
 	if err != nil {
@@ -118,30 +115,142 @@ func (r *Reader) reconstruct(a *store.InputRow) (ViewStatus, error) {
 	if err != nil {
 		return "", err
 	}
+	v, missing := iv.search(a)
+	switch {
+	case v != nil:
+		return ViewReconstructed, nil
+	case missing:
+		return ViewUnverifiable, nil
+	}
+	return ViewNotReproduced, nil
+}
+
+// search looks for the moment at which the actor was served the view it based an
+// action on. While step S was the last one, the engine was in the state after S with
+// the inputs that had arrived by then: always the first few, in order of arrival, of
+// those that the log has for step S+1. So there is no need to try other combinations.
+// missing says that the rules cannot be run as they ran then.
+func (iv *interval) search(a *store.InputRow) (found *engine.ServedView, missing bool) {
 	n := 0 // inputs that arrived before the action
 	for n < len(iv.inputs) && iv.inputs[n].ArrivalSeq < a.ArrivalSeq {
 		n++
 	}
-	missing := false
 	seen := map[string]bool{}
 	for i := 0; i <= n; i++ {
 		if i == momentsTried && n-i >= momentsTried {
 			i = n - momentsTried + 1
 		}
-		m := iv.moment(i)
-		hash, err := m.viewOf(a.ActorID, seen)
+		v, hash, err := iv.moment(i).viewOf(a.ActorID, seen)
 		switch {
 		case errors.Is(err, ErrVersion):
 			missing = true
 		case err != nil: // the rules fail here, so nobody was served this
 		case hash != nil && bytes.Equal(hash, a.ObservedViewHash):
-			return ViewReconstructed, nil
+			return v, false
 		}
 	}
-	if missing {
-		return ViewUnverifiable, nil
+	return nil, missing
+}
+
+// ActorView is what an actor was shown after a step.
+type ActorView struct {
+	engine.ServedView
+	Role string // at that step
+	// Status is ViewRecorded for a view from the save file and ViewReconstructed for
+	// one made again from the rules.
+	Status ViewStatus
+	// Proven says that the view has the hash of the one that the actor looked at.
+	Proven bool
+	// Damaged says that the save file has a view for this step, which was not used as
+	// it does not have the hash stored with it.
+	Damaged bool
+}
+
+// ServedView returns what an actor was shown, or would have been, while a step was
+// the last one, with the role that it had then. The view that --record-views kept
+// goes first. Without that the rules are applied again: to the moment at which the
+// actor looked, if it then acted on what it saw, else to the start of that time.
+func (r *Reader) ServedView(step uint64, actorID string) (*ActorView, error) {
+	role, err := r.ActorRoleAt(step, actorID)
+	if err != nil {
+		return nil, err
 	}
-	return ViewNotReproduced, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := &ActorView{Role: role}
+	_, body, sound, err := r.storedView(step, actorID)
+	if err != nil {
+		return nil, err
+	}
+	if out.Damaged = !sound; sound && body != nil {
+		out.Status, out.Proven = ViewRecorded, true
+		return out, json.Unmarshal(body, &out.ServedView)
+	}
+	if err := r.follow(); err != nil {
+		return nil, err
+	}
+	iv, err := r.interval(step)
+	if err != nil {
+		return nil, err
+	}
+	out.Status = ViewReconstructed
+	for i := range iv.inputs {
+		if a := &iv.inputs[i]; a.ActorID == actorID && isAction(a) && a.BasisStep == step && len(a.ObservedViewHash) > 0 {
+			if v, _ := iv.search(a); v != nil {
+				out.ServedView, out.Proven = *v, true
+				return out, nil
+			}
+			break
+		}
+	}
+	v, _, err := iv.moment(0).viewOf(actorID, map[string]bool{})
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, fmt.Errorf("%w: %q at step %d", ErrNoActor, actorID, step)
+	}
+	out.ServedView = *v
+	return out, nil
+}
+
+// Awaited is an actor that the gate lets act.
+type Awaited struct {
+	abi.AwaitedActor
+	Submitted bool // an action of this actor is waiting to be run
+}
+
+// GateNow returns what the gate decides after a step, and whom it waits for. While the
+// step is the last one that takes in all that has arrived since. For an earlier step,
+// where all of it let the next one start, it is as the step was committed, and
+// Submitted tells who acted before the next one.
+func (r *Reader) GateNow(step uint64) (abi.GateDecision, []Awaited, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last, err := r.b.LastStep()
+	if err != nil {
+		return abi.GateDecision{}, nil, err
+	}
+	if step > last.Step {
+		return abi.GateDecision{}, nil, notYet(step, last.Step)
+	}
+	if err := r.follow(); err != nil {
+		return abi.GateDecision{}, nil, err
+	}
+	iv, err := r.interval(step)
+	if err != nil {
+		return abi.GateDecision{}, nil, err
+	}
+	m := iv.moment(len(iv.inputs))
+	acting := m.acting
+	if step < last.Step {
+		m = iv.moment(0)
+	}
+	out := make([]Awaited, len(m.gate.AwaitedActors))
+	for i, a := range m.gate.AwaitedActors {
+		out[i] = Awaited{a, slices.Contains(acting, a.ActorID)}
+	}
+	return m.gate, out, m.err
 }
 
 // interval is the time from the commit of one step to that of the next.
@@ -197,6 +306,7 @@ type moment struct {
 	iv        *interval
 	version   int
 	connected []string
+	acting    []string // actors whose action is waiting
 	gate      abi.GateDecision
 	err       error // of the gate
 }
@@ -241,7 +351,7 @@ func (iv *interval) moment(n int) *moment {
 	pending := make([]abi.ActionRequest, 0, len(waiting))
 	for _, in := range waiting {
 		if in != nil {
-			pending = append(pending, request(in))
+			pending, m.acting = append(pending, request(in)), append(m.acting, in.ActorID)
 		}
 	}
 	if m.version >= len(iv.r.versions) {
@@ -259,16 +369,16 @@ func (m *moment) world() *world {
 	return &world{ov: store.NewOverlay(m.iv.st.Graph), row: m.iv.st.Row, connected: m.connected}
 }
 
-// viewOf returns the hash of the view that an actor would have been served, or nil
+// viewOf returns the view that an actor would have been served and its hash, or nil
 // if it is the same as in another moment, which is noted in seen.
-func (m *moment) viewOf(actorID string, seen map[string]bool) ([]byte, error) {
+func (m *moment) viewOf(actorID string, seen map[string]bool) (*engine.ServedView, []byte, error) {
 	if m.err != nil {
-		return nil, m.err
+		return nil, nil, m.err
 	}
 	gate, w := m.gate, m.world()
 	actor, ok := w.GetActor(actorID)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// All that a view depends on besides the state. What is awaited of others does
 	// not show in it.
@@ -278,18 +388,18 @@ func (m *moment) viewOf(actorID string, seen map[string]bool) ([]byte, error) {
 	}
 	key := fmt.Sprintf("%d %s %s %q", m.version, gate.Status, verbs, m.connected)
 	if seen[key] {
-		return nil, nil
+		return nil, nil, nil
 	}
 	seen[key] = true
 	cart, err := m.iv.r.runnable(m.version)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	_, hash, err := engine.ReconstructServedView(cart.Runtime, w, gate, actorID, actor.Role)
+	v, hash, err := engine.ReconstructServedView(cart.Runtime, w, gate, actorID, actor.Role)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return hash[:], nil
+	return &v, hash[:], nil
 }
 
 // guard converts a panic in cartridge code into an error.

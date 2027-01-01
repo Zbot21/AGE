@@ -158,13 +158,16 @@ func (r *Reader) IterEvents(filter EventFilter, fn func(EventRecord) error) erro
 	return nil
 }
 
+// ErrNoEvent is wrapped where an event is asked for that is not in the chronicle.
+var ErrNoEvent = errors.New("archive: there is no such event")
+
 // Event returns one event.
 func (r *Reader) Event(eventID string) (EventRecord, error) { return r.event(eventID) }
 
 func (r *Reader) event(eventID string) (EventRecord, error) {
 	found, err := r.events([]string{eventID})
 	if err == nil && len(found) == 0 {
-		err = fmt.Errorf("archive: there is no event %q", eventID)
+		err = fmt.Errorf("%w: %q", ErrNoEvent, eventID)
 	}
 	return found[eventID], err
 }
@@ -413,6 +416,12 @@ const causalNodes = 2000
 // CausalSubgraph follows the causes and the effects of an event for a number of
 // generations each.
 func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth int) (CausalGraph, error) {
+	return r.CausalSubgraphSeen(eventID, upstreamDepth, downstreamDepth, nil, 0)
+}
+
+// CausalSubgraphSeen is CausalSubgraph for an actor with these scopes, if there are
+// any, as of a step: it goes from one event to the next only where both can be seen.
+func (r *Reader) CausalSubgraphSeen(eventID string, upstreamDepth, downstreamDepth int, scopes []string, step uint64) (CausalGraph, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := CausalGraph{Root: eventID}
@@ -423,12 +432,38 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 	if err := r.openIndex(); err != nil {
 		return g, err
 	}
+	shown := []EventRecord{root}
+	if scopes != nil {
+		if shown, err = r.seen(shown, scopes, step); err != nil {
+			return g, err
+		}
+		if len(shown) == 0 {
+			return g, fmt.Errorf("%w: %q", ErrNoEvent, eventID)
+		}
+		root = shown[0]
+	}
+	// An actor is not told of events that it cannot see, also not that there are too
+	// many of them, so these are left out before anything is counted.
+	most := causalNodes
+	if scopes != nil {
+		most *= 50
+	}
 	nodes := map[string]CausalNode{eventID: {EventRecord: root}}
 	edges := map[CausalEdge]bool{}
 	// visit adds the events at the far ends of new edges, and returns those not seen yet.
 	visit := func(ids []string, depth int) ([]EventRecord, error) {
+		var open map[string]bool
+		if scopes != nil {
+			var err error
+			if open, err = r.visible(ids, scopes, step); err != nil {
+				return nil, err
+			}
+		}
 		var fresh []string
 		for _, id := range ids {
+			if scopes != nil && !open[id] {
+				continue
+			}
 			if _, ok := nodes[id]; ok {
 				continue
 			}
@@ -443,9 +478,14 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 		var out []EventRecord
 		for _, id := range fresh {
 			if ev, ok := found[id]; ok {
-				nodes[id] = CausalNode{EventRecord: ev, Depth: depth}
 				out = append(out, ev)
 			}
+		}
+		if err == nil && scopes != nil {
+			out, err = r.seen(out, scopes, step)
+		}
+		for _, ev := range out {
+			nodes[ev.Event.EventID] = CausalNode{EventRecord: ev, Depth: depth}
 		}
 		return out, err
 	}
@@ -466,7 +506,7 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 	for depth := 1; depth <= downstreamDepth && len(front) > 0; depth++ {
 		var ids []string
 		for _, ev := range front {
-			effects, more, err := r.ix.effects(ev.Event.EventID, causalNodes)
+			effects, more, err := r.ix.effects(ev.Event.EventID, most)
 			if err != nil {
 				return g, err
 			}
@@ -475,7 +515,7 @@ func (r *Reader) CausalSubgraph(eventID string, upstreamDepth, downstreamDepth i
 				edges[CausalEdge{ev.Event.EventID, id}] = true
 			}
 			ids = append(ids, effects...)
-			if len(ids) > causalNodes {
+			if len(ids) > most {
 				g.Truncated = true
 				break
 			}

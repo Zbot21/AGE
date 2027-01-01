@@ -354,22 +354,38 @@ func (r *Reader) runners(actors []Actor) error {
 		return err
 	}
 	return each(r.db, func(rows *sql.Rows) error {
-		var id string
-		var t Telemetry
-		var priced int64
-		var cost sql.NullInt64
-		if err := rows.Scan(&id, &t.Calls, &t.Retries, &t.PromptTokens, &t.CachedTokens, &t.CacheWriteTokens, &t.CompletionTokens, &t.LatencyMS, &priced, &cost); err != nil {
-			return err
-		}
-		if priced == t.Calls && cost.Valid {
-			t.CostMicroUSD = &cost.Int64
-		}
-		if a := byID[id]; a != nil {
+		id, t, err := scanTelemetry(rows)
+		if a := byID[id]; err == nil && a != nil {
 			a.Telemetry = &t
 		}
-		return nil
-	}, `SELECT actor_id, COUNT(*), SUM(attempt > 0), SUM(prompt_tokens), SUM(cached_tokens), SUM(cache_write_tokens),
-		SUM(completion_tokens), SUM(latency_ms), COUNT(estimated_cost_microusd), SUM(estimated_cost_microusd) FROM runner_telemetry GROUP BY actor_id`)
+		return err
+	}, `SELECT `+telemetryCols+` FROM runner_telemetry GROUP BY actor_id`)
+}
+
+const telemetryCols = `actor_id, COUNT(*), SUM(attempt > 0), SUM(prompt_tokens), SUM(cached_tokens), SUM(cache_write_tokens),
+		SUM(completion_tokens), SUM(latency_ms), COUNT(estimated_cost_microusd), SUM(estimated_cost_microusd)`
+
+func scanTelemetry(rows *sql.Rows) (id string, t Telemetry, err error) {
+	var priced int64
+	var cost sql.NullInt64
+	err = rows.Scan(&id, &t.Calls, &t.Retries, &t.PromptTokens, &t.CachedTokens, &t.CacheWriteTokens, &t.CompletionTokens, &t.LatencyMS, &priced, &cost)
+	if priced == t.Calls && cost.Valid {
+		t.CostMicroUSD = &cost.Int64
+	}
+	return id, t, err
+}
+
+// TelemetryOf sums up the model calls that were made for one action. It is nil if
+// the file has none.
+func (r *Reader) TelemetryOf(a ActionRef) (out *Telemetry, err error) {
+	if has, err := r.hasTable("runner_telemetry"); err != nil || !has {
+		return nil, err
+	}
+	return out, each(r.db, func(rows *sql.Rows) error {
+		_, t, err := scanTelemetry(rows)
+		out = &t
+		return err
+	}, `SELECT `+telemetryCols+` FROM runner_telemetry WHERE actor_id = ? AND request_id = ? GROUP BY actor_id`, a.ActorID, a.RequestID)
 }
 
 func (r *Reader) hasTable(name string) (bool, error) {
@@ -455,6 +471,9 @@ func plain(v abi.Value) string {
 	return string(b)
 }
 
+// ErrNoActor is wrapped where an actor is asked for that does not exist, or not yet.
+var ErrNoActor = errors.New("archive: there is no such actor")
+
 // ActorRoleAt returns the role in the actor's record as of a step.
 func (r *Reader) ActorRoleAt(step uint64, actorID string) (string, error) {
 	r.mu.Lock()
@@ -483,7 +502,7 @@ func (r *Reader) ActorRoleAt(step uint64, actorID string) (string, error) {
 		}
 	}
 	if role == "" {
-		return "", fmt.Errorf("archive: there is no actor %q at step %d", actorID, step)
+		return "", fmt.Errorf("%w: %q at step %d", ErrNoActor, actorID, step)
 	}
 	return role, nil
 }

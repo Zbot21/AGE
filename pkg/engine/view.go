@@ -297,6 +297,10 @@ func (e *Engine) Chronicle(actorID string, sinceSeq uint64, limit int) ([]store.
 }
 
 // scopesOf lists the visibility scopes an actor can see.
-func scopesOf(a *abi.ActorRecord) []string {
-	return []string{"public", "role:" + a.Role, "actor:" + a.ActorID}
+func scopesOf(a *abi.ActorRecord) []string { return VisibleScopes(a.ActorID, a.Role) }
+
+// VisibleScopes lists the entries in the visibility of an event that show it to an
+// actor who has a role.
+func VisibleScopes(actorID, role string) []string {
+	return []string{"public", "role:" + role, "actor:" + actorID}
 }
