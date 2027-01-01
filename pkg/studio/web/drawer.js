@@ -16,7 +16,7 @@ const BADGES = {
 
 export class Drawer {
   constructor(app, el) {
-    Object.assign(this, { app, tab: "commentary", id: null, turn: 0, rebuilt: "" });
+    Object.assign(this, { app, tab: "commentary", id: null, turn: 0, rebuilt: "", totals: false });
     this.tabs = h("div");
     this.body = h("div", { class: "scroll", tabindex: -1 });
     this.dm = app.S.meta.dm_controls ? new Dm(app) : null;
@@ -45,6 +45,8 @@ export class Drawer {
 
   commentary(f) {
     const { S } = this.app, out = [];
+    const total = S.lens === "raw" && S.meta.runner_telemetry; // that of all seats together
+    if (total) out.push(h("details", { class: "card", open: this.totals, ontoggle: (ev) => { this.totals = ev.target.open; } }, h("summary", {}, "What the models took in this run"), telemetry(total, "Noted by the runners of all actors, up to the last step")));
     if (S.comparing) out.push(...sides(this.app));
     if (!f) return this.body.replaceChildren(...out, h("p", { class: "empty" }, S.errors[S.run]?.code === "no_such_actor" ? "The actor is not in the world at this step." : "No step here."));
     if (S.comparing) out.push(h("h3", { class: "bar" }, `In full: ${S.run === "base" ? "this run" : "the fork"}, step ${f.step}`));
@@ -118,8 +120,8 @@ export class Drawer {
 
 const whole = (n) => n.toLocaleString("en-US");
 
-function telemetry(t) {
+function telemetry(t, title = "Noted by the runner of this actor") {
   const cost = t.estimated_cost_microusd === null ? "—" : "$" + (t.estimated_cost_microusd / 1e6).toFixed(4);
-  return h("dl", { title: "Noted by the runner of this actor" }, [["tokens in", `${whole(t.prompt_tokens)} (${whole(t.cached_tokens)} from cache)`], ["tokens out", whole(t.completion_tokens)], ["took", `${(t.latency_ms / 1000).toFixed(1)} s`],
+  return h("dl", { title }, [["tokens in", `${whole(t.prompt_tokens)} (${whole(t.cached_tokens)} from cache)`], ["tokens out", whole(t.completion_tokens)], ["took", `${(t.latency_ms / 1000).toFixed(1)} s`],
     ["calls", `${t.calls}${t.retries ? `, ${t.retries} of them retries` : ""}`], ["cost", cost]].map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
 }

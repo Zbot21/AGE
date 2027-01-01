@@ -311,6 +311,48 @@ func TestVerification(t *testing.T) {
 	}
 }
 
+// What is hidden comes in pages too, and one entity is found without a look at the others.
+func TestHiddenPages(t *testing.T) {
+	run := wake(t, 12, engine.Options{})
+	run.Close()
+	s := serve(t, Options{Save: run.Path})
+	all := s.frame("lens=actor:hero&diff_against=raw").Diff
+	if all.HiddenTotal < 5 || len(all.Hidden) != all.HiddenTotal || all.Next != nil {
+		t.Fatalf("%+v", all)
+	}
+	var got []string
+	for cursor := ""; ; {
+		d := s.frame("lens=actor:hero&diff_against=raw&entity_limit=2&diff_cursor=" + url.QueryEscape(cursor)).Diff
+		for _, e := range d.Hidden {
+			got = append(got, e.ID)
+		}
+		if d.HiddenTotal != all.HiddenTotal || len(d.Hidden) > 2 {
+			t.Fatalf("%+v", d)
+		}
+		if d.Next == nil {
+			break
+		}
+		cursor = *d.Next
+	}
+	if len(got) != len(all.Hidden) || !slices.IsSorted(got) {
+		t.Errorf("%v", got)
+	}
+	// The last step of a run that nobody goes on with is kept like any other.
+	if kept := s.s.runs[0].views.list; len(kept) != 1 || kept[0].step != 12 {
+		t.Errorf("%d views are kept", len(kept))
+	}
+	one := func(id string) frameAnswer { return s.frame("lens=actor:hero&diff_against=raw&entity_id=" + id) }
+	if f := one("stone"); len(f.Entities) != 0 || f.Diff.HiddenTotal != 1 || f.Diff.Hidden[0].ID != "stone" {
+		t.Errorf("%+v", f.Diff)
+	}
+	if f := one("body:peer"); len(f.Entities) != 1 || f.Diff.HiddenTotal != 0 || len(f.Diff.Masked) != 1 {
+		t.Errorf("%+v", f.Diff)
+	}
+	if f := one("nothing"); len(f.Entities) != 0 || f.Diff.HiddenTotal != 0 {
+		t.Errorf("%+v", f.Diff)
+	}
+}
+
 func TestForgedSender(t *testing.T) {
 	run := wake(t, 15, engine.Options{})
 	run.Close()
@@ -341,6 +383,11 @@ func TestForgedSender(t *testing.T) {
 	}
 	if m := last(s.frame("step=12")); !m.Forged || m.TrueSender != "peer" || m.Sender != "hero" {
 		t.Errorf("%+v", m)
+	}
+	for _, c := range s.frame("step=12").Channels {
+		if c.ID == "chan:wall" && (len(c.Messages) != 1 || c.Messages[0].Sender != "nobody" || c.Messages[0].Forged || c.Messages[0].InTransit) {
+			t.Errorf("%+v", c.Messages)
+		}
 	}
 	if m := last(s.frame("step=12&lens=actor:hero")); m.Forged || m.TrueSender != "" || m.Sender != "hero" {
 		t.Errorf("%+v", m)
@@ -566,7 +613,7 @@ func TestViewports(t *testing.T) {
 		if code != 200 || !strings.Contains(body, `data-hints="`+hints+`" data-viewport="`+viewport+`"`) {
 			t.Errorf("%d %s", code, body)
 		}
-		for _, want := range []string{"sandbox allow-scripts;", "default-src 'none'", "connect-src 'none'", "form-action 'none'", "frame-src 'none'", "script-src " + s.url + "/api/studio/viewports/wake/ " + s.url + "/api/studio/sandbox.js;"} {
+		for _, want := range []string{"sandbox allow-scripts;", "default-src 'none'", "connect-src 'none'", "form-action 'none'", "frame-src 'none'", "script-src 'self';", "img-src 'self' data: blob:;"} {
 			if !strings.Contains(csp, want) {
 				t.Errorf("the policy lacks %s: %s", want, csp)
 			}
@@ -597,7 +644,7 @@ func TestViewports(t *testing.T) {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self';") || !strings.Contains(csp, "frame-src "+s.url+"/api/studio/sandbox/;") || strings.Contains(csp, "unsafe") {
+	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self';") || !strings.Contains(csp, "frame-src 'self';") || strings.Contains(csp, "unsafe") {
 		t.Errorf("the page has the policy %q", csp)
 	}
 }

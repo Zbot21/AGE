@@ -31,6 +31,7 @@ export class Map2D {
       if (!held) return this.hover(ev);
       const dx = ev.offsetX - held.x, dy = ev.offsetY - held.y;
       if (!held.moved && Math.hypot(dx, dy) < 4) return;
+      if (!this.view) return; // the map was resized meanwhile
       this.view.x += dx;
       this.view.y += dy;
       held = { x: ev.offsetX, y: ev.offsetY, moved: true };
@@ -51,8 +52,8 @@ export class Map2D {
 
   hasPlaces() {
     const f = this.pane.frame;
-    if (f?.bounds) this.bounds = f.bounds;
-    return Boolean(this.bounds) || (f?.entities ?? []).some(place);
+    if (f?.measured) this.bounds = f.bounds ?? null; // else those of the last frame that was asked for them
+    return Boolean(this.bounds) || [...f?.entities ?? [], ...f?.lens_diff?.hidden ?? []].some(place);
   }
 
   draw(f, hints) {
@@ -60,14 +61,20 @@ export class Map2D {
     Object.assign(this, { f, hints, layout });
     if (this.layout !== this.was) this.view = null;
     this.was = this.layout;
-    this.set(f.entities, f.relations);
-    if ((layout === "coords_2d" || layout === "grid") && this.hasPlaces() && f.next_cursor !== null) this.region();
+    this.partial = false;
+    this.set(f);
+    if ((layout === "coords_2d" || layout === "grid") && this.hasPlaces() && this.more()) this.region();
   }
+  more() { return this.f.next_cursor !== null || (this.f.lens_diff?.next_cursor ?? null) !== null; }
 
-  set(entities, relations) {
+  // set takes the entities to draw from a frame, and with the fog shown also those that
+  // the actor does not see.
+  set({ entities: seen, relations, lens_diff: d }) {
+    const veiled = new Map((d?.masked ?? []).map((m) => [m.id, Object.keys(m.omitted).length + Object.keys(m.changed).length]));
+    const unseen = new Set((d?.hidden ?? []).map((e) => e.id)), entities = d ? [...seen, ...d.hidden] : seen;
     const { hints, layout } = this, hint = (id) => hints?.entities.get(id) ?? {};
     this.nodes = new Map();
-    const add = (e, x, y, cell) => this.nodes.set(e.id, { id: e.id, e, x, y, cell, ...pick(hint(e.id)) });
+    const add = (e, x, y, cell) => this.nodes.set(e.id, { id: e.id, e, x, y, cell, unseen: unseen.has(e.id), veiled: veiled.get(e.id) ?? 0, ...pick(hint(e.id)) });
     const pick = (t) => ({ label: t.label, badge: t.badge, color: t.color, status: t.status });
     if (layout === "circle_table") {
       const seated = entities.filter((e) => hint(e.id).seat !== undefined).sort((a, b) => hint(a.id).seat - hint(b.id).seat);
@@ -89,22 +96,23 @@ export class Map2D {
       if (layout === "circle_table") this.edges = [];
       for (const e of hints.edges) if (this.nodes.has(e.from) && this.nodes.has(e.to)) this.edges.push({ ...e, hinted: true });
     }
-    const total = this.f.entity_total, n = this.nodes.size;
-    this.note.textContent = n === total ? `${n} entities` : `${n} of ${total} entities` + (layout === "graph" && total > n ? ". Pick a kind in the table, or select an entity, to see others" : this.partial ? ". Zoom in to see all of a region" : "");
+    const total = this.f.entity_total + (d?.hidden_total ?? 0), n = this.nodes.size;
+    const shown = [...this.nodes.values()].filter((e) => e.unseen).length;
+    this.note.textContent = n === total ? `${n} entities` : `${n} of ${total} entities` + (layout === "graph" && total > n ? ". Pick a kind in the table, or select an entity, to see others" : this.partial ? ". Zoom in to see all of a region" : "") + (d ? `. ${shown} of them, ringed and pale, are not visible to ${this.app.S.lens.replace("actor:", "")}` : "");
     this.names.replaceChildren(this.pane.kindLegend([...new Set([...this.nodes.values()].map((d) => d.e.kind))].sort()));
     this.paint();
   }
 
   // loadRegion asks for what lies in the part of the map that can be seen.
   async loadRegion() {
-    if (!this.f || !this.view || !this.el.isConnected || !["coords_2d", "grid"].includes(this.layout) || !this.hasPlaces() || this.f.next_cursor === null) return;
+    if (!this.f || !this.view || !this.el.isConnected || !["coords_2d", "grid"].includes(this.layout) || !this.hasPlaces() || !this.more()) return;
     const v = this.view, w = this.canvas.clientWidth, tall = this.canvas.clientHeight, turn = ++this.turn, f = this.f;
     const bbox = [-v.x / v.k, -v.y / v.k, (w - v.x) / v.k, (tall - v.y) / v.k].map((n, i) => (i < 2 ? Math.floor(n) - 1 : Math.ceil(n) + 1)).join(",");
     try {
       const got = await get("frame", { run: this.pane.run, step: f.step, ...this.app.lensParams(), bbox, entity_limit: DOTS });
       if (turn !== this.turn || f !== this.f) return;
-      this.partial = got.next_cursor !== null;
-      this.set(got.entities, got.relations);
+      this.partial = got.next_cursor !== null || (got.lens_diff?.next_cursor ?? null) !== null;
+      this.set(got);
     } catch (err) {
       this.note.textContent = err.message;
     }
@@ -130,13 +138,14 @@ export class Map2D {
 
   paint() {
     if (!this.el.isConnected || !this.f || !this.canvas.clientWidth) return;
-    const { c, w, h: tall } = sized(this.canvas);
+    const { c, w, h: tall } = sized(this.canvas), ink = getComputedStyle(this.canvas), color = (name) => ink.getPropertyValue(name).trim();
+    const text = color("--text"), dim = color("--dim"), veil = color("--veil"), line = color("--edge");
     this.view ??= this.fit(w, tall);
     const v = this.view, X = (n) => n.x * v.k + v.x, Y = (n) => n.y * v.k + v.y, size = this.size();
     c.textAlign = "center";
     for (const e of this.edges.slice(0, 4000)) {
       const a = this.nodes.get(e.from), b = this.nodes.get(e.to), x1 = X(a), y1 = Y(a), x2 = X(b), y2 = Y(b);
-      c.strokeStyle = e.color ?? (e.hinted ? "#9c9c9c" : "#444");
+      c.strokeStyle = e.color ?? (e.hinted ? dim : line);
       c.fillStyle = c.strokeStyle;
       c.lineWidth = e.hinted ? 2 : 1;
       c.setLineDash(e.style === "dashed" ? [5, 4] : e.style === "dotted" ? [2, 3] : []);
@@ -151,7 +160,7 @@ export class Map2D {
         for (const s of [0.4, -0.4]) c.lineTo(x - Math.cos(t + s) * 7, y - Math.sin(t + s) * 7);
         c.fill();
       }
-      if (e.hinted && e.label) { c.fillStyle = "#efefef"; c.fillText(e.label, (x1 + x2) / 2, (y1 + y2) / 2 - 4); }
+      if (e.hinted && e.label) { c.fillStyle = text; c.fillText(e.label, (x1 + x2) / 2, (y1 + y2) / 2 - 4); }
     }
     c.setLineDash([]);
     c.lineWidth = 1;
@@ -163,12 +172,16 @@ export class Map2D {
       c.beginPath();
       if (n.cell) c.rect(x - size, y - size, size * 2 - 1, size * 2 - 1);
       else c.arc(x, y, size, 0, 7);
+      c.globalAlpha = n.unseen ? 0.3 : 1;
       c.fill();
-      if (n.id === this.app.S.entity) { c.strokeStyle = "#fff"; c.lineWidth = 2; c.stroke(); c.lineWidth = 1; }
+      c.globalAlpha = 1;
+      if (n.unseen || n.veiled) { c.strokeStyle = veil; c.lineWidth = 1.5; c.setLineDash(n.unseen ? [3, 3] : []); c.stroke(); c.setLineDash([]); c.lineWidth = 1; }
+      if (n.id === this.app.S.entity) { c.strokeStyle = text; c.lineWidth = 2; c.stroke(); c.lineWidth = 1; }
       if (named) {
-        c.fillStyle = "#efefef";
+        c.fillStyle = n.unseen ? veil : text;
         c.fillText((n.label ?? n.id) + (n.badge ? ` · ${n.badge}` : ""), x, y + size + 12);
-        if (n.status) { c.fillStyle = "#9c9c9c"; c.fillText(n.status, x, y + size + 24); }
+        const more = [n.status, n.veiled ? `${n.veiled} veiled` : ""].filter(Boolean).join(" · ");
+        if (more) { c.fillStyle = n.veiled ? veil : dim; c.fillText(more, x, y + size + 24); }
       }
     }
   }
@@ -190,7 +203,7 @@ export class Map2D {
   hover(ev) {
     if (!this.view) return;
     const n = this.near(ev.offsetX, ev.offsetY);
-    tip(ev, n ? `${n.label ? n.label + " · " : ""}${n.id} (${n.e.kind})\n${text(Object.entries(n.e.props ?? {}).map(([k, val]) => `${k} ${text(val, 60)}`).join("\n"), 300)}` : "");
+    tip(ev, n ? `${n.label ? n.label + " · " : ""}${n.id} (${n.e.kind})${n.unseen ? ", not visible to this actor" : n.veiled ? `, ${n.veiled} properties veiled` : ""}\n${text(Object.entries(n.e.props ?? {}).map(([k, val]) => `${k} ${text(val, 60)}`).join("\n"), 300)}` : "");
   }
 }
 

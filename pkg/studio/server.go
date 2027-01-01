@@ -62,6 +62,7 @@ type Server struct {
 type run struct {
 	*archive.Reader
 	views views
+	still bool // nobody is expected to go on with it while Studio looks
 }
 
 const defaultCacheBudget = 512 << 20
@@ -104,7 +105,7 @@ func New(opts Options) (s *Server, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		s.runs[i] = &run{Reader: r}
+		s.runs[i] = &run{Reader: r, still: !opts.Follow && opts.DMURL == ""}
 	}
 	if opts.Compare != "" { // the page needs it first of all, and it tells if there is nothing to compare
 		if _, err := s.align(); err != nil {
@@ -165,7 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "+
-			"frame-src "+source(r, "/api/studio/sandbox/")+"; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+			"frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-cache")
 		files.ServeHTTP(w, r)
 	})
@@ -213,15 +214,6 @@ func (s *Server) known(hostport string) bool {
 	return !strings.Contains(host, ".") || slices.ContainsFunc([]string{".local", ".lan", ".internal", ".home.arpa"}, func(end string) bool {
 		return strings.HasSuffix(strings.ToLower(host), end)
 	})
-}
-
-// source names a path of this server in a Content-Security-Policy. That has no way to
-// write an IPv6 address, so there it is all of the server.
-func source(r *http.Request, path string) string {
-	if strings.Contains(r.Host, "[") {
-		return "'self'"
-	}
-	return "http://" + r.Host + path
 }
 
 // ---- answers ----
@@ -397,7 +389,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 			trouble = err.Error()
 			text, _ := json.Marshal(map[string]string{"message": trouble})
 			ok = say("event: trouble\ndata: %s\n\n", text)
-		case err == nil && int64(step) > told:
+		case err == nil && (int64(step) > told || trouble != ""): // the trouble is over as well
 			trouble, told = "", int64(step)
 			ok = say("event: tick\ndata: {\"latest_step\":%d,\"latest_time\":%d,\"max_salience\":%d}\n\n", step, time, salience)
 		}

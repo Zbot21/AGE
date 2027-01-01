@@ -226,14 +226,15 @@ func (s *Server) frame(req *http.Request) (any, error) {
 	}
 	out := &frameAnswer{LastStep: last.Step, Lens: "raw", Actions: []action{}, Channels: []channel{}, Actors: []actorNow{}, Relations: []abi.Relation{}}
 	var l lens
+	var v *shown
 	if actorID == "" {
 		err = r.raw(out, step, &f, cursor, limit, bounds)
 	} else {
 		if l, err = r.lensOf(actorID, step); err == nil {
-			err = r.seen(out, l, step, last.Step, &f, cursor, limit, bounds)
+			v, err = r.seen(out, l, step, last.Step, &f, cursor, limit, bounds)
 		}
 		if err == nil && against != "" {
-			out.Diff, err = r.diff(out, l, step, last.Step, &f, q.Get("diff_cursor"), limit)
+			out.Diff, err = r.diff(out, v, &f, q.Get("diff_cursor"), limit)
 		}
 	}
 	if err != nil {
@@ -335,8 +336,9 @@ func rawChannel(w *store.Overlay, ch *abi.Entity, names map[string]string) chann
 		if e, ok := w.GetEntity(rel.FromID); ok {
 			m := newMessage(e.Props)
 			m.TrueSender = e.Props["true_sender_id"].String
-			m.Forged = m.TrueSender != m.Sender
-			m.InTransit = !e.Props["delivered"].Bool
+			m.Forged = m.TrueSender != "" && m.TrueSender != m.Sender // messages made without the library may not say
+			delivered, told := e.Props["delivered"]
+			m.InTransit = told && !delivered.Bool
 			out.Messages = append(out.Messages, m)
 		}
 	}
@@ -384,7 +386,7 @@ func (r *run) view(l lens, step, last uint64) (*shown, error) {
 		v.kinds[served.Entities[i].Kind]++
 	}
 	slices.SortStableFunc(v.entities, func(a, b *abi.Entity) int { return cmp.Compare(a.ID, b.ID) })
-	if step == last { // the actor may yet be shown another
+	if step == last && !r.still { // the actor may yet be shown another
 		return v, nil
 	}
 	r.views.list = slices.Insert(r.views.list, 0, v)
@@ -416,16 +418,23 @@ func (v *shown) find(id string) *abi.Entity {
 }
 
 // seen fills in what an actor was shown, and nothing else.
-func (r *run) seen(out *frameAnswer, l lens, step, last uint64, f *filter, cursor string, limit int, bounds bool) error {
+func (r *run) seen(out *frameAnswer, l lens, step, last uint64, f *filter, cursor string, limit int, bounds bool) (*shown, error) {
 	v, err := r.view(l, step, last)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	out.Step, out.Time, out.StepKind = v.Step, v.Time, v.StepKind
 	out.Lens, out.Role = "actor:"+l.actor, v.Role
 	out.View = &view{v.ActorView.Status, v.Proven, v.Damaged, v.ServedView.Status, nonNil(v.Affordances)}
 	out.Kinds, out.Total = v.kinds, len(v.entities)
-	out.Entities, out.Next = take(v.after(cursor), f, limit)
+	if f.id != "" {
+		out.Entities = []*abi.Entity{}
+		if e := v.find(f.id); e != nil {
+			out.Entities = append(out.Entities, e)
+		}
+	} else {
+		out.Entities, out.Next = take(v.after(cursor), f, limit)
+	}
 	onPage := map[string]bool{}
 	for _, e := range out.Entities {
 		onPage[e.ID] = true
@@ -451,7 +460,7 @@ func (r *run) seen(out *frameAnswer, l lens, step, last uint64, f *filter, curso
 			out.Channels = append(out.Channels, seenChannel(e))
 		}
 	}
-	return nil
+	return v, nil
 }
 
 // seenChannel reads a channel as project_channels of @age/messages.star shows it.
@@ -473,17 +482,21 @@ func seenChannel(e *abi.Entity) channel {
 }
 
 // diff compares what an actor was shown with the world.
-func (r *run) diff(out *frameAnswer, l lens, step, last uint64, f *filter, cursor string, limit int) (*diff, error) {
-	v, err := r.view(l, step, last)
-	if err != nil {
-		return nil, err
-	}
-	st, err := r.State(step)
+func (r *run) diff(out *frameAnswer, v *shown, f *filter, cursor string, limit int) (*diff, error) {
+	st, err := r.State(v.step)
 	if err != nil {
 		return nil, err
 	}
 	d := &diff{Hidden: []*abi.Entity{}, Masked: []masked{}}
-	for e := range st.Graph.EntitiesAfter(f.kind, "") {
+	w := store.NewOverlay(st.Graph)
+	all := st.Graph.EntitiesAfter(f.kind, "")
+	if f.id != "" {
+		all = slices.Values([]*abi.Entity{})
+		if e, ok := w.GetEntity(f.id); ok {
+			all = slices.Values([]*abi.Entity{e})
+		}
+	}
+	for e := range all {
 		if !f.fits(e) || v.find(e.ID) != nil {
 			continue
 		}
@@ -496,7 +509,6 @@ func (r *run) diff(out *frameAnswer, l lens, step, last uint64, f *filter, curso
 			d.Next = &d.Hidden[limit-1].ID
 		}
 	}
-	w := store.NewOverlay(st.Graph)
 	for _, e := range out.Entities {
 		truth, ok := w.GetEntity(e.ID)
 		if !ok { // made by the lens

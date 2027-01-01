@@ -100,8 +100,11 @@ var sandboxPage = template.Must(template.New("").Parse(`<!doctype html>
 // sandbox serves the document in which the files of a viewport run. Both the iframe
 // that shows it and its own policy say sandbox, so it has an origin of its own even
 // when it is opened by itself: it cannot reach the page around it, cookies or this
-// server's API, and has no way to send anything anywhere. The policy of the page
-// around it keeps it from going to another address.
+// server's API, and has no way to send anything anywhere else. It may load scripts,
+// styles, pictures and fonts from this server, which is what 'self' means here: browsers
+// go by the address of the document and not by its origin. So it holds as well for an
+// IPv6 address, which a policy cannot name, and behind a proxy that adds TLS. The policy
+// of the page around it keeps it from going to another address.
 func (s *Server) sandbox(w http.ResponseWriter, r *http.Request) {
 	p := s.plugin(r.PathValue("name"))
 	if p == nil {
@@ -112,8 +115,8 @@ func (s *Server) sandbox(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-DNS-Prefetch-Control", "off")
-	h.Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src "+
-		source(r, viewportsPath+p.ID+"/")+" "+source(r, "/api/studio/sandbox.js")+"; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "+
+	h.Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'self'; "+
+		"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "+
 		"connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'")
 	sandboxPage.Execute(w, p)
 }

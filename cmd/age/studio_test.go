@@ -82,7 +82,7 @@ func TestStudioUsage(t *testing.T) {
 
 func TestParseSize(t *testing.T) {
 	for in, want := range map[string]int64{"512M": 512 << 20, "2G": 2 << 30, "64k": 64 << 10, "1MiB": 1 << 20, "100MB": 100 << 20, "4096": 4096,
-		"": 0, "M": 0, "0": 0, "-5M": 0, "1.5G": 0, "9999999999G": 0, "5X": 0} {
+		"": 0, "M": 0, "0": 0, "-5M": 0, "1.5G": 0, "512BBB": 0, "512I": 0, "512IB": 0, "B": 0, "512MIBB": 0, "512B": 512, "9999999999G": 0, "5X": 0} {
 		if got, err := parseSize(in); got != want || (err == nil) != (want > 0) {
 			t.Errorf("%q: %d, %v", in, got, err)
 		}

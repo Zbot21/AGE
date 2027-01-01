@@ -27,22 +27,39 @@ export class Dm {
       const f = await get("frame", { gate: 1, entity_limit: 1 });
       if (turn !== this.turn) return;
       this.gate = f.gate;
+      if (this.asked !== f.step) this.ask.hidden = true; // that was about another step
+      else if (!this.ask.hidden) this.warn();
+      this.at = f.step;
       const missing = this.missing();
       this.state.replaceChildren(h("h3", {}, `The live run is at step ${f.step}`),
         f.gate.status === "ended" ? h("p", {}, `It has ended${f.gate.end_reason ? ": " + f.gate.end_reason : ""}.`) : f.gate.awaited.length ? h("dl", {}, f.gate.awaited.map((a) => [h("dt", {}, a.actor_id), h("dd", { class: a.submitted ? "good" : "warning" }, a.submitted ? "✓ has acted" : "… still to act")])) : h("p", { class: "dim" }, "It waits for nobody."),
         missing.length ? h("p", { class: "dim" }, `Waiting for ${missing.length} of ${f.gate.awaited_total}.`) : "");
       for (const b of [this.force, this.advance, this.act]) b.disabled = f.gate.status === "ended";
     } catch (err) {
-      if (turn === this.turn) this.state.replaceChildren(h("p", { class: "trouble" }, err.message));
+      if (turn !== this.turn) return;
+      this.gate = null;
+      this.state.replaceChildren(h("p", { class: "trouble" }, err.message));
+      if (!this.ask.hidden) this.warn();
     }
   }
   missing() { return (this.gate?.awaited ?? []).filter((a) => !a.submitted).map((a) => a.actor_id); }
 
-  // confirm says whose turn is lost before a step is forced.
-  confirm() {
-    const missing = this.missing(), done = () => { this.ask.hidden = true; };
+  // confirm asks anew who has yet to act, and says whose turn is lost before a step is
+  // forced.
+  async confirm() {
+    this.force.disabled = true;
+    await this.draw();
+    this.force.disabled = this.gate?.status === "ended";
+    if (this.force.disabled) return;
+    this.asked = this.at;
     this.ask.hidden = false;
-    this.ask.replaceChildren(h("p", { class: "serious" }, missing.length
+    this.warn();
+  }
+  warn() {
+    const missing = this.missing(), done = () => { this.ask.hidden = true; };
+    this.ask.replaceChildren(h("p", { class: "serious" }, !this.gate
+      ? "⚠ This runs the step without waiting. Studio cannot tell who has yet to act, so somebody may lose the turn."
+      : missing.length
       ? `⚠ This runs the step without waiting. ${missing.join(", ")} ${missing.length === 1 ? "has" : "have"} not acted and will lose the turn, or get whatever the rules do for the absent.`
       : "⚠ This runs the step without waiting. Everybody asked has acted."),
     h("div", { class: "row" }, h("button", { class: "danger", onclick: () => { done(); this.send("dm/control", { control_id: nonce(), kind: "force_advance_step" }); } }, "Force it"), h("button", { onclick: done }, "Cancel")));
@@ -66,6 +83,7 @@ export class Dm {
     try {
       const got = await post(path, body);
       const bad = got.status === "rejected" || got.code;
+      if (!bad) this.app.advanced();
       this.tell(bad ? "critical" : "good", bad ? `✗ Refused: ${got.message || got.code}` : `✓ ${got.status || "done"}${got.resolved_step ? ` in step ${got.resolved_step}` : ""}`);
     } catch (err) {
       this.tell("critical", `✗ ${err.message}`);

@@ -79,7 +79,7 @@ func (r *Reader) settledOrAdmitted(step uint64) ([]store.InputRow, error) {
 // EventQuery selects a page of the chronicle.
 type EventQuery struct {
 	EventFilter
-	// Scopes, if any, are those of an actor, as engine.VisibleScopes lists them. Only
+	// Scopes, unless nil, are those of an actor, as engine.VisibleScopes lists them. Only
 	// events that one of them opens are returned, without what the engine keeps from
 	// an actor: whom else they are visible to, their place in the whole chronicle and
 	// causes that the actor cannot see.
@@ -91,6 +91,9 @@ type EventQuery struct {
 
 // EventPage returns a page of events, and whether there are more after it.
 func (r *Reader) EventPage(q EventQuery) (out []EventRecord, more bool, err error) {
+	if q.Scopes != nil && len(q.Scopes) == 0 { // whom nothing is open to
+		return nil, false, nil
+	}
 	// The places of the events in the range: they rise with the steps.
 	var first, last sql.NullInt64
 	err = r.db.QueryRow(`SELECT (SELECT seq FROM chronicle_events WHERE step >= ?1 ORDER BY step, rowid LIMIT 1),

@@ -74,8 +74,10 @@ async function load(to) {
     const got = await Promise.all(["base", "fork"].map(async (run) => {
       if (steps[run] === undefined) return [null, null];
       try {
-        return [await get("frame", { run, step: steps[run], bounds: wantsBounds(run) ? 1 : "", ...app.lensParams() }), null];
+        const measured = wantsBounds(run);
+        return [Object.assign(await get("frame", { run, step: steps[run], bounds: measured ? 1 : "", ...app.lensParams() }), { measured }), null];
       } catch (err) {
+        delete bounded[run];
         return [null, err];
       }
     }));
@@ -91,12 +93,13 @@ async function load(to) {
   draw();
 }
 
-// Bounds take a look at every entity, so a large world is asked for them once.
-const bounded = {};
+// Bounds take a look at every entity, so a large world is asked for them once for each
+// lens that is put on.
+const bounded = {}; // the lens that they were last asked for, by run
 function wantsBounds(run) {
   const total = S.frames[run]?.entity_total;
-  if (total > 20000 && bounded[run]) return false;
-  bounded[run] = true;
+  if (total > 20000 && bounded[run] === S.lens) return false;
+  bounded[run] = S.lens;
   return true;
 }
 
@@ -293,6 +296,22 @@ const renew = debounce(1500, async () => { // new actors, roles and the outcome
     drawTop();
   } catch { /* the next step brings another chance */ }
 });
+
+// advanced is called when the dm of this page has moved the run on. With --follow the
+// stream brings the news.
+app.advanced = async () => {
+  if (S.meta.follow || S.run !== "base") return;
+  const wasLast = S.step === S.latest.step;
+  try {
+    S.meta = await get("meta");
+  } catch (err) {
+    return fail(err);
+  }
+  S.latest = { step: S.meta.last_step, time: S.meta.last_time };
+  parts.timeline.renew();
+  if (wasLast) await app.go(S.latest.step);
+  else drawTop();
+};
 
 app.setFollow = (on) => {
   S.follow = on;

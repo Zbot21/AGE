@@ -12,7 +12,7 @@ export function compareBar(app) {
   const apart = p.common ? "both runs are the same here" : !p.base ? "only the fork has this step" : !p.fork ? "only this run has this step" : "";
   return [
     h("strong", {}, `Forked after step ${a.fork_step}`), a.fork_note ? h("span", { class: "dim" }, `“${text(a.fork_note, 120)}”`) : "",
-    ...causes.map((c) => h("span", { class: "chip" }, c)), h("button", { onclick: () => app.jump({ step: S.run === "fork" ? a.fork_step : a.fork_step }) }, "Go to the fork"),
+    ...causes.map((c) => h("span", { class: "chip" }, c)), h("button", { onclick: () => app.jump({ step: a.fork_step }) }, "Go to the fork"),
     h("span", { class: "row" }, go(p.position - 1), h("span", {}, `time ${p.time} · ${p.step_kind || "start"} ${p.index_within_group + 1}`), go(p.position + 1)),
     apart ? h("span", { class: "chip" + (p.common ? "" : " warning") }, apart) : "",
     h("span", { class: "end row" }, side("base"), side("fork")),

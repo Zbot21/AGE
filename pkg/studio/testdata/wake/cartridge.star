@@ -12,6 +12,10 @@ def init(ctx, world):
         messages.channel(LOUNGE, "Dead lounge", visibility_mode = "role", history_policy = "full_on_join", allowed_roles = ["dead"]),
         [mut.create(a.entity_id, "character", {"x": i * 10, "y": i, "secret": "secret of " + a.actor_id}, tags = ["can_forge"] if a.actor_id == "peer" else []) for i, a in enumerate(folk)],
         [messages.join(world, a.entity_id, SQUARE) for a in folk],
+        # A channel made without the library, whose messages say less.
+        mut.create("chan:wall", "channel", {"name": "Wall"}),
+        mut.create("scrawl", "message", {"seq": 1, "sender": "nobody", "body": "was here"}),
+        mut.link("scrawl", "POSTED_IN", "chan:wall", {"seq": 1}),
         mut.create("stone", "scenery", {"row": 3, "col": 4}),
     ]
 

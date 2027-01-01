@@ -7,10 +7,11 @@ import { Plugin } from "./plugin.js";
 import { Map2D } from "./map.js";
 
 const PAGE = 200;
+const START = { seen: "", hidden: "" }; // a page: after which entities it goes on
 
 export class Pane {
   constructor(app, run) {
-    Object.assign(this, { app, run, mode: "auto", hints: null, kind: "", q: "", pages: [""], turn: 0, failure: "", broken: false });
+    Object.assign(this, { app, run, mode: "auto", hints: null, kind: "", q: "", pages: [START], turn: 0, failure: "", broken: false });
     this.title = h("div", { class: "bar", hidden: !app.S.comparing });
     this.tabs = h("div");
     this.banner = h("div", { class: "banner", hidden: true });
@@ -31,7 +32,7 @@ export class Pane {
       });
       this.el.append(this.plugin.el);
     }
-    this.search = debounce(200, () => { this.pages = [""]; this.load(); });
+    this.search = debounce(200, () => { this.pages = [START]; this.load(); });
   }
 
   close() {
@@ -62,7 +63,7 @@ export class Pane {
       const side = S.pair?.[this.run];
       this.title.replaceChildren(h("strong", {}, this.run === "base" ? "This run" : "The fork"), " ", h("span", { class: "dim" }, side ? `step ${side.step}` : "has no such step"));
     }
-    this.pages = [""];
+    this.pages = [START];
     if (this.plugin && f) this.plugin.show(this.payload());
     if (this.plugin && !f) this.plugin.el.hidden = true;
     if (!f) {
@@ -88,6 +89,9 @@ export class Pane {
   }
 
   showBanner() {
+    const theme = this.hints?.theme;
+    if (["day", "night"].includes(theme)) this.el.dataset.theme = theme;
+    else delete this.el.dataset.theme;
     const b = this.hints?.banner;
     this.banner.hidden = !b;
     this.banner.className = "banner " + (["good", "warning", "critical"].includes(b?.status) ? b.status : "");
@@ -130,7 +134,7 @@ export class Pane {
     const names = Object.keys(f.kinds).sort();
     if (this.kind && !names.includes(this.kind)) names.push(this.kind);
     const bar = h("div", { class: "bar row" },
-      h("select", { "aria-label": "Kind", onchange: (ev) => { this.kind = ev.target.value; this.pages = [""]; this.load(); } },
+      h("select", { "aria-label": "Kind", onchange: (ev) => { this.kind = ev.target.value; this.pages = [START]; this.load(); } },
         h("option", { value: "" }, "All kinds"), names.map((k) => h("option", { value: k, selected: k === this.kind }, `${k} (${f.kinds[k] ?? 0})`))),
       h("input", { type: "search", placeholder: "Find by id or tag", "aria-label": "Find by id or tag", value: this.q, oninput: (ev) => { this.q = ev.target.value; this.search(); } }),
       this.count, h("span", { class: "end" }));
@@ -147,26 +151,28 @@ export class Pane {
   }
 
   async load() {
-    const turn = ++this.turn, cursor = this.pages.at(-1);
+    const turn = ++this.turn, page = this.pages.at(-1), more = (f) => f.next_cursor !== null || (f.lens_diff?.next_cursor ?? null) !== null;
     let f = this.frame;
     if (!f || !this.rows) return;
     try {
-      if (this.kind || this.q || cursor || f.next_cursor !== null) f = await get("frame", this.params({ entity_cursor: cursor, entity_limit: PAGE }));
+      if (this.kind || this.q || page !== START || more(f)) f = await get("frame", this.params({ entity_cursor: page.seen, diff_cursor: page.hidden, entity_limit: PAGE }));
     } catch (err) {
       if (turn === this.turn) this.rows.replaceChildren(h("p", { class: "trouble" }, err.message));
       return;
     }
     if (turn !== this.turn) return;
-    const paged = this.pages.length > 1 || f.next_cursor !== null;
+    const paged = this.pages.length > 1 || more(f);
+    // Whichever of the two lists ends first stays at its end.
+    const next = () => ({ seen: f.next_cursor ?? f.entities.at(-1)?.id ?? page.seen, hidden: f.lens_diff?.next_cursor ?? f.lens_diff?.hidden.at(-1)?.id ?? page.hidden });
     this.pager.replaceChildren(...paged ? [
       h("button", { disabled: this.pages.length < 2, onclick: () => { this.pages.pop(); this.load(); } }, "Previous"), " ",
-      h("button", { disabled: f.next_cursor === null, onclick: () => { this.pages.push(f.next_cursor); this.load(); } }, "Next")] : []);
+      h("button", { disabled: !more(f), onclick: () => { this.pages.push(next()); this.load(); } }, "Next")] : []);
     if (this.table === "relations") this.relations(f);
-    else this.entities(f, cursor);
+    else this.entities(f, paged);
     this.mark();
   }
 
-  entities(f, cursor) {
+  entities(f, paged) {
     const { S } = this.app, d = f.lens_diff, masks = new Map((d?.masked ?? []).map((m) => [m.id, m]));
     const row = (e, hidden) => {
       const hint = this.hints?.entities.get(e.id), m = masks.get(e.id), veiled = m ? Object.keys(m.omitted).length + Object.keys(m.changed).length : 0;
@@ -178,8 +184,8 @@ export class Pane {
           (e.tags ?? []).map((t) => [" ", h("span", { class: "chip" }, "#" + t)]),
           hidden ? [" ", h("span", { class: "chip veil" }, "not visible")] : veiled ? [" ", h("span", { class: "chip veil", title: "Properties that this actor is not shown, or is shown with another value" }, `${veiled} veiled`)] : ""));
     };
-    this.count.textContent = d ? `${f.entities.length} seen here, ${d.hidden_total} not visible to ${S.lens.replace("actor:", "")}` : `${f.entities.length}${f.next_cursor !== null || cursor ? " on this page" : ""}`;
-    const rows = [...f.entities.map((e) => row(e, false)), ...(cursor ? [] : d?.hidden ?? []).map((e) => row(e, true))];
+    this.count.textContent = d ? `${f.entities.length} seen and ${d.hidden.length} hidden${paged ? " on this page" : ""}, ${d.hidden_total} in all not visible to ${S.lens.replace("actor:", "")}` : `${f.entities.length}${paged ? " on this page" : ""}`;
+    const rows = [...f.entities.map((e) => row(e, false)), ...(d?.hidden ?? []).map((e) => row(e, true))];
     this.rows.replaceChildren(rows.length ? h("table", {}, h("thead", {}, h("tr", {}, ["Entity", "Kind", "Properties"].map((t) => h("th", {}, t)))), h("tbody", {}, rows)) : h("p", { class: "empty" }, "No entity fits."));
   }
 
@@ -192,13 +198,15 @@ export class Pane {
 
   cards(f) {
     const known = f.entities.filter((e) => this.hints?.entities.has(e.id));
-    const list = (known.length ? known : f.entities).slice(0, PAGE);
+    const d = f.lens_diff, hidden = new Set(d?.hidden ?? []), masks = new Map((d?.masked ?? []).map((m) => [m.id, Object.keys(m.omitted).length + Object.keys(m.changed).length]));
+    const list = [...(known.length ? known : f.entities).slice(0, PAGE), ...[...hidden].slice(0, PAGE)];
     this.body.replaceChildren(h("div", { class: "scroll cards" }, list.map((e) => {
       const hint = this.hints?.entities.get(e.id) ?? {};
-      return h("div", { class: "card", "data-id": e.id, tabindex: 0, role: "button", style: { "border-top-color": hint.color ?? kinds.color(e.kind) }, onclick: () => this.select("entity", e.id) },
-        h("div", { class: "row" }, h("strong", {}, hint.label ?? e.id), hint.badge ? h("span", { class: "chip" }, hint.badge) : ""), hint.status ? h("div", {}, hint.status) : "",
+      return h("div", { class: "card" + (hidden.has(e) ? " hidden-from" : ""), "data-id": e.id, tabindex: 0, role: "button", style: { "border-top-color": hint.color ?? kinds.color(e.kind) }, onclick: () => this.select("entity", e.id) },
+        h("div", { class: "row" }, h("strong", {}, hint.label ?? e.id), hint.badge ? h("span", { class: "chip" }, hint.badge) : "",
+          hidden.has(e) ? h("span", { class: "chip veil" }, "not visible") : masks.get(e.id) ? h("span", { class: "chip veil" }, `${masks.get(e.id)} veiled`) : ""), hint.status ? h("div", {}, hint.status) : "",
         h("div", { class: "dim" }, text(Object.entries(e.props ?? {}).map(([k, v]) => `${k} ${text(v, 40)}`).join(" · "), 160)));
-    })));
+    })), d && d.hidden_total > PAGE ? h("p", { class: "bar dim" }, `${d.hidden_total} are not visible to this actor. The table lists them all.`) : "");
   }
 
   kindLegend(names) { return legend(kinds.items(names)); }

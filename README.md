@@ -304,8 +304,9 @@ and `truncated`: it holds 500 entities at most), `lensDiff` (what the fog hides,
 `stepEvents`, `actions`, `channels` and `compareFrame`, the same of the other run, or null.
 
 They run in an iframe with `sandbox="allow-scripts"` and an origin of its own. They cannot
-read the page or its cookies, call the API, or load anything but files of their own
-directory. They still see all that the frame has, so use only files that you trust.
+read the page, its cookies or the API, and can reach no other server. Pictures, styles and
+fonts may lie beside them in the directory; name them by `new URL("art/table.png", import.meta.url)`.
+They still see all that the frame has, so use only files that you trust.
 
 ## Writing a cartridge
 

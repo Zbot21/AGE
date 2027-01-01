@@ -97,6 +97,9 @@ func TestBrowse(t *testing.T) {
 		}
 	}
 
+	if evs, more, err := r.EventPage(EventQuery{EventFilter: EventFilter{ToStep: last}, Scopes: []string{}, Limit: 3}); err != nil || more || len(evs) != 0 {
+		t.Errorf("whom nothing is open to gets %d events, %v, %v", len(evs), more, err)
+	}
 	st, err := r.State(last)
 	if err != nil || hashOf(st) != st.Row.StateHash {
 		t.Error(err)

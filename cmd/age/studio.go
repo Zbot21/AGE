@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -86,18 +87,18 @@ func studioCmd(args []string, _ io.Reader, out, errOut io.Writer) (err error) {
 	return nil
 }
 
+var size = regexp.MustCompile(`^([0-9]+)(?:([KMGT])(?:I?B)?|B)?$`) // MiB and MB mean the same here
+
 // parseSize reads a number of bytes such as 512M or 2G.
 func parseSize(s string) (int64, error) {
-	digits := strings.TrimRight(strings.ToUpper(s), "IB") // MiB and MB mean the same here
-	shift := 0
-	if n := len(digits); n > 0 {
-		if i := strings.IndexByte("KMGT", digits[n-1]); i >= 0 {
-			digits, shift = digits[:n-1], 10*(i+1)
+	if m := size.FindStringSubmatch(strings.ToUpper(s)); m != nil {
+		shift := 0
+		if m[2] != "" {
+			shift = 10 * (strings.Index("KMGT", m[2]) + 1)
+		}
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 && n <= math.MaxInt64>>shift {
+			return n << shift, nil
 		}
 	}
-	n, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil || n <= 0 || n > math.MaxInt64>>shift {
-		return 0, fmt.Errorf("%q is not a size like 512M or 2G", s)
-	}
-	return n << shift, nil
+	return 0, fmt.Errorf("%q is not a size like 512M or 2G", s)
 }
