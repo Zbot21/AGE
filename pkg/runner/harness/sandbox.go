@@ -1,5 +1,5 @@
 // Package harness implements isolated, stateless per-turn CLI & agent harness
-// runners for AGE Phase 1.5 (sandbox framework, harness:agy, harness:cmd).
+// runners for AGE Phase 1.5 (sandbox framework, harness:agy, harness:cmd, harness:claude).
 package harness
 
 import (
@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,7 @@ const (
 func init() {
 	runner.RegisterBackend("harness:agy", NewAgy)
 	runner.RegisterBackend("harness:cmd", NewCmd)
+	runner.RegisterBackend("harness:claude", NewClaude)
 }
 
 // Sandbox encapsulates the Four Mandatory Harness Isolation Rules (Phase 1.5 Section 4.2):
@@ -56,6 +58,17 @@ type Invocation struct {
 	Stdin      []byte // optional stdin payload (avoids argv E2BIG on large prompts)
 	PassEnv    []string
 	ExtraFiles map[string][]byte // relative path inside WorkDir -> contents (written 0600)
+
+	// output, if set, reads stdout as it arrives, in place of the shared parser
+	// over what was captured of it.
+	output outputParser
+}
+
+// outputParser reads a harness's stdout. The process may still be writing when
+// parsed is called.
+type outputParser interface {
+	io.Writer
+	parsed() *parsedHarnessOutput
 }
 
 // SeatPrep holds paths written into an isolated 0700 seat workdir for one turn.
@@ -317,6 +330,11 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 	stderrBuf := &cappedBuffer{max: maxCaptureBytes}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
+	parseOutput := func() *parsedHarnessOutput { return parseHarnessOutput(stdoutBuf.String()) }
+	if inv.output != nil {
+		cmd.Stdout = inv.output
+		parseOutput = inv.output.parsed
+	}
 
 	// Arm single-action turn gate on the host so the subprocess can submit at
 	// most one move while being allowed postSubmitGrace to flush usage and notes.
@@ -405,7 +423,7 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 		case <-time.After(postSubmitGrace):
 			terminateGroup()
 		}
-		return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+		return s.buildActedResult(prep, parseOutput(), st, time.Since(t0)), nil
 	}
 
 	// waitPendingThenFinish handles simultaneous turns where this seat's move
@@ -437,7 +455,7 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 				if cur, ok := checkDone(); ok {
 					st = cur
 				}
-				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+				return s.buildActedResult(prep, parseOutput(), st, time.Since(t0)), nil
 			case <-ticker.C:
 				if tc.CheckSeatStatus != nil {
 					if cur, err := tc.CheckSeatStatus(); err == nil && cur != host.SeatPending {
@@ -483,7 +501,7 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 				return handleDoneStatus(st)
 			}
 			terminateGroup()
-			metrics := s.buildFailedMetrics(stdoutBuf.String(), tc.CanonicalModel, time.Since(t0), "timeout")
+			metrics := s.buildFailedMetrics(parseOutput(), tc.CanonicalModel, time.Since(t0), "timeout")
 			return runner.TurnResult{
 				Outcome:     runner.OutcomeTimeout,
 				ErrorKind:   "timeout",
@@ -503,17 +521,29 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 			// Always clean up any helper processes left behind in -pgid (SIGTERM -> SIGKILL).
 			cleanupResidualGroup()
 			if st, done := checkDone(); done {
-				return s.buildActedResult(prep, stdoutBuf.String(), st, time.Since(t0)), nil
+				return s.buildActedResult(prep, parseOutput(), st, time.Since(t0)), nil
 			}
-			outStr := stdoutBuf.String()
+			out := parseOutput()
 			errStr := stderrBuf.String()
-			if detectHarnessRefusal(outStr, errStr) {
-				metrics := s.buildFailedMetrics(outStr, tc.CanonicalModel, time.Since(t0), "refusal")
+			refused := out != nil && out.Refusal
+			if inv.output == nil {
+				refused = detectHarnessRefusal(stdoutBuf.String(), errStr)
+			}
+			if refused {
+				metrics := s.buildFailedMetrics(out, tc.CanonicalModel, time.Since(t0), "refusal")
 				return runner.TurnResult{
 					Outcome:     runner.OutcomeRefusal,
 					ErrorKind:   "refusal",
-					ErrorDetail: "harness reported safety refusal",
+					ErrorDetail: strings.TrimSpace("harness reported safety refusal " + refusalDetail(out)),
 					Calls:       []runner.CallMetrics{metrics},
+				}, nil
+			}
+			if out != nil && out.Failure != "" {
+				return runner.TurnResult{
+					Outcome:     out.Failure,
+					ErrorKind:   out.ErrorKind,
+					ErrorDetail: out.ErrorDetail,
+					Calls:       []runner.CallMetrics{s.buildFailedMetrics(out, tc.CanonicalModel, time.Since(t0), out.ErrorKind)},
 				}, nil
 			}
 			errKind := "harness_no_action"
@@ -522,7 +552,10 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 				errKind = "harness_exit"
 				detail = fmt.Sprintf("harness exited (%v): %s", waitErr, strings.TrimSpace(errStr))
 			}
-			metrics := s.buildFailedMetrics(outStr, tc.CanonicalModel, time.Since(t0), errKind)
+			if out != nil && out.ErrorDetail != "" {
+				detail += ": " + out.ErrorDetail
+			}
+			metrics := s.buildFailedMetrics(out, tc.CanonicalModel, time.Since(t0), errKind)
 			return runner.TurnResult{
 				Outcome:     runner.OutcomeValidation,
 				ErrorKind:   errKind,
@@ -533,13 +566,13 @@ func (s *Sandbox) Run(ctx context.Context, tc *runner.TurnContext, buildInv func
 	}
 }
 
-func (s *Sandbox) buildFailedMetrics(stdout, fallbackModel string, elapsed time.Duration, errKind string) runner.CallMetrics {
+func (s *Sandbox) buildFailedMetrics(parsed *parsedHarnessOutput, fallbackModel string, elapsed time.Duration, errKind string) runner.CallMetrics {
 	metrics := runner.CallMetrics{
 		RespondingModel: fallbackModel,
 		LatencyMs:       elapsed.Milliseconds(),
 		ErrorKind:       errKind,
 	}
-	if parsed := parseHarnessOutput(stdout); parsed != nil {
+	if parsed != nil {
 		if parsed.RespondingModel != "" {
 			metrics.RespondingModel = parsed.RespondingModel
 		}
@@ -554,11 +587,11 @@ func (s *Sandbox) buildFailedMetrics(stdout, fallbackModel string, elapsed time.
 	return metrics
 }
 
-func (s *Sandbox) buildActedResult(prep *SeatPrep, stdout string, status host.SeatStatus, elapsed time.Duration) runner.TurnResult {
+func (s *Sandbox) buildActedResult(prep *SeatPrep, parsed *parsedHarnessOutput, status host.SeatStatus, elapsed time.Duration) runner.TurnResult {
 	metrics := runner.CallMetrics{LatencyMs: elapsed.Milliseconds()}
 	var nb *string
 
-	if parsed := parseHarnessOutput(stdout); parsed != nil {
+	if parsed != nil {
 		if parsed.RespondingModel != "" {
 			metrics.RespondingModel = parsed.RespondingModel
 		}
@@ -599,6 +632,19 @@ type parsedHarnessOutput struct {
 	UsageKnown       bool
 	NotebookUpdate   *string
 	Refusal          bool
+
+	// Set by a harness's own parser when the harness says why it ended early:
+	// OutcomeFailed or OutcomeTransport, with the reason. ErrorDetail may also stand alone.
+	Failure     runner.TurnOutcomeKind
+	ErrorKind   string
+	ErrorDetail string
+}
+
+func refusalDetail(p *parsedHarnessOutput) string {
+	if p == nil || p.ErrorDetail == "" {
+		return ""
+	}
+	return "(" + p.ErrorDetail + ")"
 }
 
 type rawHarnessEnvelope struct {
@@ -751,17 +797,21 @@ func parseHarnessOutput(stdout string) *parsedHarnessOutput {
 }
 
 func extractNotebookFromText(text string) *string {
-	idx := strings.IndexByte(text, '{')
-	if idx < 0 {
-		return nil
-	}
-	var m map[string]any
-	if err := json.NewDecoder(strings.NewReader(text[idx:])).Decode(&m); err == nil {
-		if s, ok := m["notebook_update"].(string); ok {
-			return &s
+	// Prose before the object may hold braces of its own, so try each one.
+	for {
+		idx := strings.IndexByte(text, '{')
+		if idx < 0 {
+			return nil
 		}
+		text = text[idx:]
+		var m map[string]any
+		if err := json.NewDecoder(strings.NewReader(text)).Decode(&m); err == nil {
+			if s, ok := m["notebook_update"].(string); ok {
+				return &s
+			}
+		}
+		text = text[1:]
 	}
-	return nil
 }
 
 func detectHarnessRefusal(stdout, stderr string) bool {
