@@ -100,11 +100,12 @@ seats:
   sets itself: `model`, `messages`, `system`, `tools`, `tool_choice` and `stream`.
 - `harness:claude`: one `claude -p` per turn, which remembers nothing but the seat's
   notebook. It has only the game's tools and loads no settings files, so that no hook or
-  second model plays along. `allow_host_tools: true` gives back those built-in tools that
-  need no permission, such as reading files. `effort` is the only param it uses. An
-  `args_template` replaces every argument, and has to include `--output-format stream-json
-  --verbose` for usage and notes to be recorded. It stays signed in through `CLAUDE_CONFIG_DIR` or
-  `HOME`; name an API key in `pass_env`.
+  second model plays along. `allow_host_tools: true` gives back those built-in tools
+  that need no permission, such as reading files. `effort` is the only param it uses. An
+  `args_template` replaces every argument, and has to include
+  `--output-format stream-json --verbose` for usage and notes to be recorded, and
+  `--include-partial-messages` for the usage of a turn that is cut short. It stays
+  signed in through `CLAUDE_CONFIG_DIR` or `HOME`; name an API key in `pass_env`.
 - Claude Code tells its model the email address of the account it is signed in to. A
   model could repeat it in a message or a rationale, which the save file keeps. Sign in
   with another account if that matters.

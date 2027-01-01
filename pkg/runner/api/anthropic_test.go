@@ -406,3 +406,23 @@ seats:
 		}
 	}
 }
+
+func TestAnthropicHeadersFromParams(t *testing.T) {
+	t.Setenv("TEST_ANTHROPIC_KEY", "fake-claude-key")
+	// YAML reads an unquoted date as a time.
+	for _, params := range []string{`{ anthropic_version: 2023-06-01, betas: [] }`, `{ anthropic_version: "2023-06-01" }`} {
+		srv, calls := messagesAPI(t, func(_ int, req claudeRequest) (int, any) {
+			if got := req.header.Get("anthropic-version"); got != "2023-06-01" {
+				t.Errorf("params %s: anthropic-version = %q", params, got)
+			}
+			if got, ok := req.header["Anthropic-Beta"]; ok {
+				t.Errorf("params %s: anthropic-beta = %q, want no such header", params, got)
+			}
+			return 200, claudeMove(req, map[string]any{"input_tokens": 1, "output_tokens": 1})
+		})
+		playWorld(t, anthropicMonbattle(srv.URL, "stop: { max_steps: 1 }", params))
+		if calls.Load() == 0 {
+			t.Errorf("params %s: no call", params)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -127,8 +128,14 @@ func applyAnthropicParams(params map[string]any, body map[string]any, headers ma
 				}
 			}
 		case "anthropic_version":
+			if date, ok := v.(time.Time); ok { // what YAML makes of an unquoted date
+				v = date.Format(time.DateOnly)
+			}
 			headers["anthropic-version"] = fmt.Sprint(v)
 		case "betas":
+			if list, ok := v.([]any); ok && len(list) == 0 {
+				continue
+			}
 			if list, ok := v.([]any); ok {
 				names := make([]string, len(list))
 				for i, b := range list {

@@ -129,7 +129,7 @@ func (r *ClaudeRunner) invocation(tc *runner.TurnContext, prep *SeatPrep, stream
 	inv.Args = []string{
 		"-p",
 		"--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", // the only usage a killed process leaves behind
+		"--include-partial-messages", // or a killed process leaves no output tokens behind
 		"--strict-mcp-config", "--mcp-config", prep.MCPConfigFile,
 		"--allowedTools", "mcp__age__*",
 		"--disallowedTools", "mcp__age__wait_for_turn",
@@ -274,23 +274,31 @@ func (c *claudeStream) apiEvent(ev *claudeAPIEvent) {
 		}
 		c.current = ev.Message.ID
 		c.lastModel = ev.Message.Model
-		c.setUsage(ev.Message.Usage)
+		c.addUsage(c.current, ev.Message.Usage)
 	case "message_delta":
-		c.setUsage(ev.Usage)
+		c.addUsage(c.current, ev.Usage)
 		if ev.Delta != nil {
 			c.setStop(ev.Delta)
 		}
 	}
 }
 
-func (c *claudeStream) setUsage(u *claudeUsage) {
+// addUsage takes in a count of one API message. Counts only grow, and an event may
+// leave out those that an earlier one gave, so the highest of each is the latest.
+func (c *claudeStream) addUsage(id string, u *claudeUsage) {
 	if u == nil {
 		return
 	}
 	if c.usage == nil {
 		c.usage = map[string]claudeUsage{}
 	}
-	c.usage[c.current] = *u
+	have := c.usage[id]
+	c.usage[id] = claudeUsage{
+		InputTokens:              max(have.InputTokens, u.InputTokens),
+		CacheCreationInputTokens: max(have.CacheCreationInputTokens, u.CacheCreationInputTokens),
+		CacheReadInputTokens:     max(have.CacheReadInputTokens, u.CacheReadInputTokens),
+		OutputTokens:             max(have.OutputTokens, u.OutputTokens),
+	}
 }
 
 func (c *claudeStream) setStop(s *claudeStop) {
@@ -301,9 +309,15 @@ func (c *claudeStream) setStop(s *claudeStop) {
 }
 
 func (c *claudeStream) assistant(m *claudeMessage) {
+	// Without partial messages, these are the only sign of a refusal and the only
+	// usage before the result.
+	if m.StopReason == "refusal" {
+		c.setStop(&m.claudeStop)
+	}
 	if m.Model == "" || m.Model == "<synthetic>" {
 		return // written by Claude Code itself
 	}
+	c.addUsage(m.ID, m.Usage)
 	c.lastModel = m.Model
 	for _, b := range m.Content {
 		switch b.Type {
@@ -353,6 +367,7 @@ func (c *claudeStream) otherModels() []string {
 func (c *claudeStream) parsed() *parsedHarnessOutput {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.line(c.pending) // a last line may lack its newline; half a line is not JSON
 
 	var sum claudeUsage
 	add := func(u claudeUsage) {

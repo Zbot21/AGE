@@ -1,5 +1,5 @@
 // Package api implements pure-Go (net/http only, zero CGO) direct LLM API
-// runners for AGE Phase 1.5: openai-compat (native + json_fallback) native gemini, and native anthropic.
+// runners for AGE Phase 1.5: openai-compat (native + json_fallback), native gemini, and native anthropic.
 package api
 
 import (

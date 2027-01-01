@@ -50,14 +50,16 @@ func fakeClaude(mode string) int {
 	emit(`{"type":"system","subtype":"init","model":"claude-from-init","tools":["mcp__age__use_move"]}`)
 
 	switch mode {
-	case "refuse", "refuse_other_result":
+	case "refuse", "refuse_other_result", "refuse_no_partials":
 		usage := `{"input_tokens":2,"cache_creation_input_tokens":900,"cache_read_input_tokens":4000,"output_tokens":0}`
 		refusal := `"stop_reason":"refusal","stop_details":{"type":"refusal","category":"reasoning_extraction"}`
-		start("msg_1", usage)
-		delta("{"+refusal+"}", usage)
+		if mode != "refuse_no_partials" {
+			start("msg_1", usage)
+			delta("{"+refusal+"}", usage)
+		}
 		emit(`{"type":"assistant","message":{"id":"x","model":"<synthetic>",` + refusal + `,"content":[{"type":"text","text":"API Error"}],"usage":{"input_tokens":0,"output_tokens":0}}}`)
 		resultStop := "refusal"
-		if mode == "refuse_other_result" {
+		if mode != "refuse" {
 			resultStop = "stop_sequence"
 		}
 		emit(`{"type":"result","subtype":"success","is_error":true,"stop_reason":"` + resultStop + `","terminal_reason":"api_error","api_error_status":null,"result":"API Error","usage":` + usage + `,"modelUsage":{"claude-test-5":{"inputTokens":2,"outputTokens":0,"cacheReadInputTokens":4000,"cacheCreationInputTokens":900}}}`)
@@ -78,8 +80,13 @@ func fakeClaude(mode string) int {
 		return 1
 	case "hang":
 		start("msg_1", `{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":1}`)
-		delta(`{"stop_reason":"tool_use"}`, `{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":30}`)
+		delta(`{"stop_reason":"tool_use"}`, `{"output_tokens":30}`) // the API may leave out what message_start gave
 		start("msg_2", `{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":1}`)
+		time.Sleep(time.Hour)
+	case "hang_no_partials":
+		for range 2 { // one line for each content block, with the same usage
+			emit(`{"type":"assistant","message":{"id":"msg_1","model":"claude-test-5","stop_reason":null,"content":[],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":50,"output_tokens":3}}}`)
+		}
 		time.Sleep(time.Hour)
 	}
 
@@ -171,7 +178,8 @@ func fakeClaude(mode string) int {
 		emit(filler)
 	}
 	emit(`{"type":"assistant","message":{"id":"msg_2","model":"claude-test-5","stop_reason":null,"content":[{"type":"text","text":"My move {tackle} is in.\n\n{\"notebook_update\": \"they lead with {water}\"}"}],"usage":` + usage(3) + `}}`)
-	emit(`{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"...","usage":` + usage(100) + `,"modelUsage":{"claude-test-5[1m]":{"inputTokens":10,"outputTokens":100,"cacheReadInputTokens":4000,"cacheCreationInputTokens":2000},"claude-small-5":{"inputTokens":7,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}`)
+	// The last line comes without a newline.
+	fmt.Print(`{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"...","usage":` + usage(100) + `,"modelUsage":{"claude-test-5[1m]":{"inputTokens":10,"outputTokens":100,"cacheReadInputTokens":4000,"cacheCreationInputTokens":2000},"claude-small-5":{"inputTokens":7,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0}}}`)
 	return 0
 }
 
@@ -387,6 +395,8 @@ func TestHarnessClaudeFailures(t *testing.T) {
 		{"gave_up", "", "harness_exit", 2, [4]int64{}, "reason given"},
 		{"signed_out", "", "authentication_failed", 1, [4]int64{}, "Please run /login"},
 		{"overloaded", "", "http_529", 2, [4]int64{}, "Overloaded"},
+		{"refuse_no_partials", "", "refusal", 1, [4]int64{4002, 4000, 900, 0}, "reasoning_extraction"},
+		{"hang_no_partials", ", turn_timeout: 2s", "timeout", 1, [4]int64{52, 50, 100, 3}, "turn_timeout"},
 		{"hang", ", turn_timeout: 2s", "timeout", 1, [4]int64{104, 100, 110, 31}, "turn_timeout"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
