@@ -6,6 +6,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	_ "modernc.org/sqlite"
 
 	"github.com/Zbot21/AGE/pkg/abi"
@@ -1263,4 +1267,181 @@ on_failure:
 
 func writeFileHelper(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o600)
+}
+
+// A step that force_advance_step runs need not settle the seats that failed: a dm
+// edit that came in just before goes first. They must then be forced in the next
+// step, without asking their models again.
+func TestFailedSeatIsForcedAgainAfterAnotherStep(t *testing.T) {
+	m, res, err, models := runForceTest(t, 1)
+	if err != nil || !res.Ended {
+		t.Fatalf("run: %+v, %v", res, err)
+	}
+	// The refused turn is the default action's, and the next turn is the model's again.
+	if want := []string{engine.ModelDefault, "m/p1-m"}; !slices.Equal(models, want) || m.callCount.Load() != 2 {
+		t.Errorf("actions by %q after %d model calls, want %q after 2", models, m.callCount.Load(), want)
+	}
+}
+
+// Forced steps that never settle the failed seat do not go on for ever.
+func TestForcingStopsWhenItNeverSettlesTheSeat(t *testing.T) {
+	m, res, err, models := runForceTest(t, 1000)
+	var stuck *runner.StuckError
+	if !errors.As(err, &stuck) || len(models) != 0 || m.callCount.Load() != 1 {
+		t.Errorf("run: %+v, %v; actions by %q after %d model calls, want a StuckError after 1", res, err, models, m.callCount.Load())
+	}
+}
+
+// runForceTest plays a cartridge whose first edits forced steps are not the seat's,
+// with a model that refuses its first turn. It returns who took each action.
+func runForceTest(t *testing.T, edits int) (*mockRunner, runner.RunResult, error, []string) {
+	t.Helper()
+	cartDir := t.TempDir()
+	// A forced step is an edit of its own, as when it meets one of a dm. No time
+	// passes, so the seat's two turns have the same prompt step.
+	if err := os.WriteFile(filepath.Join(cartDir, "cartridge.star"), fmt.Appendf(nil, `
+EDITS = %d
+
+def init(ctx, world):
+    return [mut.create("state", "state", {"turns": 0, "edits": 0})]
+
+def check_gate(world, pending, controls):
+    state = world.get_entity("state")
+    awaited = {"p1": ["finish"]}
+    if state.get("turns") == 2:
+        return gate.ended("done")
+    if any([c.kind == "force_advance_step" for c in controls]) and state.get("edits") < EDITS:
+        return gate.run("edit", 0, awaited = awaited)
+    if pending:
+        return gate.run("turn", 0, requests = pending, awaited = awaited)
+    return gate.wait(awaited)
+
+def edit(ctx, world):
+    return [mut.set_prop("state", "edits", world.get_entity("state").get("edits") + 1)]
+
+def finish(ctx, world, args):
+    return [mut.set_prop("state", "turns", world.get_entity("state").get("turns") + 1)]
+
+def default_action(ctx, world):
+    return action("finish", {}) if world.get_entity("state").get("edits") == EDITS else None
+
+def project_view(ctx, world):
+    return lens.view(entities = list(world.entities_by_kind("state")))
+
+cartridge(
+    name = "forcetest",
+    version = "1.0.0",
+    entity_kinds = ["state"],
+    verbs = [verb("finish", finish, roles = ["player"])],
+    init = init,
+    check_gate = check_gate,
+    default_action = default_action,
+    project_view = project_view,
+    on_step_end = [hook("edit", edit, step_kinds = ["edit"])],
+)
+`, edits), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &mockRunner{kind: fmt.Sprintf("mock-force-%d", edits), prefix: "m"}
+	m.onTurn = func(ctx context.Context, tc *runner.TurnContext) (runner.TurnResult, error) {
+		if m.callCount.Load() == 1 {
+			return runner.TurnResult{Outcome: runner.OutcomeRefusal, ErrorKind: "refusal"}, nil
+		}
+		reply, err := tc.MCP.CallTool(ctx, "finish", map[string]any{
+			"request_id": tc.RequestID, "basis_step": tc.BasisStep, "rationale": "done",
+		})
+		if err != nil {
+			return runner.TurnResult{Outcome: runner.OutcomeTransport, ErrorDetail: err.Error()}, err
+		}
+		return runner.TurnResult{Outcome: runner.OutcomeActed, ActionStatus: reply.Status, ResolvedStep: reply.Step}, nil
+	}
+	registerTestBackend(t, m.kind, m)
+
+	cfg, err := runner.ParseConfig([]byte(fmt.Sprintf(`
+version: 1
+cartridge: %s
+save: %s
+seed: 42
+stop: { max_steps: 100 }
+backends:
+  b1: { kind: %s }
+seats:
+  p1: { role: player, backend: b1, model: p1-m }
+on_failure: { then: default_action, if_stuck: abort }
+`, cartDir, filepath.Join(t.TempDir(), "force.sqlite"), m.kind)), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cart, err := starlark.LoadDir(cfg.Cartridge, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.NewMem(store.Meta{WorldSeed: 42})
+	e, err := engine.New(st, cart, []abi.ActorRecord{{ActorID: "p1", Role: "player"}}, engine.Options{FlushEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	orch, err := runner.NewOrchestrator(e, cfg, runner.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, runErr := orch.Run(ctx)
+	inputs, err := st.InputsAfter(0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models []string
+	for _, in := range inputs {
+		if in.Kind == store.KindAction {
+			models = append(models, in.ModelID)
+		}
+	}
+	return m, res, runErr, models
+}
+
+// A connection left open holds up the shutdown of the server at the end of a run.
+func TestMCPClientCloseEndsItsConnections(t *testing.T) {
+	var mu sync.Mutex
+	open := map[net.Conn]http.ConnState{}
+	opened := 0
+	server := sdk.NewServer(&sdk.Implementation{Name: "test", Version: "1"}, nil)
+	srv := httptest.NewUnstartedServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil))
+	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch s {
+		case http.StateNew:
+			opened++
+			open[c] = s
+		case http.StateClosed:
+			delete(open, c)
+		default:
+			open[c] = s
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	c, err := runner.ConnectMCP(context.Background(), srv.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		mu.Lock()
+		left, n := len(open), opened
+		mu.Unlock()
+		if left == 0 && n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d connections still open after Close", left, n)
+		}
+	}
 }
