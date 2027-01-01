@@ -62,7 +62,7 @@ type Server struct {
 type run struct {
 	*archive.Reader
 	views views
-	still bool // nobody is expected to go on with it while Studio looks
+	path  string
 }
 
 const defaultCacheBudget = 512 << 20
@@ -105,7 +105,7 @@ func New(opts Options) (s *Server, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		s.runs[i] = &run{Reader: r, still: !opts.Follow && opts.DMURL == ""}
+		s.runs[i] = &run{Reader: r, path: path}
 	}
 	if opts.Compare != "" { // the page needs it first of all, and it tells if there is nothing to compare
 		if _, err := s.align(); err != nil {

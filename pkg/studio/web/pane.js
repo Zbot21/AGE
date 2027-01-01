@@ -151,7 +151,7 @@ export class Pane {
   }
 
   async load() {
-    const turn = ++this.turn, page = this.pages.at(-1), more = (f) => f.next_cursor !== null || (f.lens_diff?.next_cursor ?? null) !== null;
+    const turn = ++this.turn, page = this.pages.at(-1), more = (f) => f.next_cursor !== null || this.table !== "relations" && (f.lens_diff?.next_cursor ?? null) !== null;
     let f = this.frame;
     if (!f || !this.rows) return;
     try {

@@ -21,11 +21,12 @@ export class Dm {
       h("div", { class: "card" }, h("h3", {}, "Act as the dm"), this.box, h("div", { class: "row" }, this.why, this.act)), this.said);
   }
 
+  // draw is true once it has asked, and false if a later one has taken over.
   async draw() {
     const turn = ++this.turn;
     try {
       const f = await get("frame", { gate: 1, entity_limit: 1 });
-      if (turn !== this.turn) return;
+      if (turn !== this.turn) return false;
       this.gate = f.gate;
       if (this.asked !== f.step) this.ask.hidden = true; // that was about another step
       else if (!this.ask.hidden) this.warn();
@@ -36,11 +37,12 @@ export class Dm {
         missing.length ? h("p", { class: "dim" }, `Waiting for ${missing.length} of ${f.gate.awaited_total}.`) : "");
       for (const b of [this.force, this.advance, this.act]) b.disabled = f.gate.status === "ended";
     } catch (err) {
-      if (turn !== this.turn) return;
+      if (turn !== this.turn) return false;
       this.gate = null;
       this.state.replaceChildren(h("p", { class: "trouble" }, err.message));
       if (!this.ask.hidden) this.warn();
     }
+    return true;
   }
   missing() { return (this.gate?.awaited ?? []).filter((a) => !a.submitted).map((a) => a.actor_id); }
 
@@ -55,14 +57,25 @@ export class Dm {
     this.ask.hidden = false;
     this.warn();
   }
-  warn() {
-    const missing = this.missing(), done = () => { this.ask.hidden = true; };
-    this.ask.replaceChildren(h("p", { class: "serious" }, !this.gate
+  // forced sends it if what the warning said still holds, and else warns anew.
+  async forced() {
+    const now = () => JSON.stringify([this.gate && this.at, this.missing()]), before = now();
+    this.ask.hidden = true;
+    const asked = await this.draw();
+    if (this.gate?.status === "ended") return;
+    if (asked && now() === before) return this.send("dm/control", { control_id: nonce(), kind: "force_advance_step" });
+    this.asked = this.at;
+    this.ask.hidden = false;
+    this.warn("This has changed since you were asked. ");
+  }
+  warn(news = "") {
+    const missing = this.missing();
+    this.ask.replaceChildren(news && h("p", {}, news), h("p", { class: "serious" }, !this.gate
       ? "⚠ This runs the step without waiting. Studio cannot tell who has yet to act, so somebody may lose the turn."
       : missing.length
       ? `⚠ This runs the step without waiting. ${missing.join(", ")} ${missing.length === 1 ? "has" : "have"} not acted and will lose the turn, or get whatever the rules do for the absent.`
       : "⚠ This runs the step without waiting. Everybody asked has acted."),
-    h("div", { class: "row" }, h("button", { class: "danger", onclick: () => { done(); this.send("dm/control", { control_id: nonce(), kind: "force_advance_step" }); } }, "Force it"), h("button", { onclick: done }, "Cancel")));
+    h("div", { class: "row" }, h("button", { class: "danger", onclick: () => this.forced() }, "Force it"), h("button", { onclick: () => { this.ask.hidden = true; } }, "Cancel")));
   }
 
   action() {

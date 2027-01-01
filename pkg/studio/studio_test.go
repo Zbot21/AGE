@@ -337,7 +337,7 @@ func TestHiddenPages(t *testing.T) {
 	if len(got) != len(all.Hidden) || !slices.IsSorted(got) {
 		t.Errorf("%v", got)
 	}
-	// The last step of a run that nobody goes on with is kept like any other.
+	// The last step is kept for as long as nobody writes to the save.
 	if kept := s.s.runs[0].views.list; len(kept) != 1 || kept[0].step != 12 {
 		t.Errorf("%d views are kept", len(kept))
 	}
@@ -350,6 +350,20 @@ func TestHiddenPages(t *testing.T) {
 	}
 	if f := one("nothing"); len(f.Entities) != 0 || f.Diff.HiddenTotal != 0 {
 		t.Errorf("%+v", f.Diff)
+	}
+}
+
+// A view of the last step is read anew once the run has gone on, with or without Follow.
+func TestLastViewMovesOn(t *testing.T) {
+	run := wake(t, 4, engine.Options{})
+	defer run.Close()
+	s := serve(t, Options{Save: run.Path})
+	if v := s.frame("lens=actor:peer&step=4").View; v.Proven {
+		t.Fatalf("peer has not looked yet, but the view is %+v", v)
+	}
+	goOnWake(run, 7)
+	if v := s.frame("lens=actor:peer&step=4").View; !v.Proven {
+		t.Errorf("the view is still %+v", v)
 	}
 }
 

@@ -96,7 +96,7 @@ export class Map2D {
       if (layout === "circle_table") this.edges = [];
       for (const e of hints.edges) if (this.nodes.has(e.from) && this.nodes.has(e.to)) this.edges.push({ ...e, hinted: true });
     }
-    const total = this.f.entity_total + (d?.hidden_total ?? 0), n = this.nodes.size;
+    const total = this.f.entity_total + (this.f.lens_diff?.hidden_total ?? 0), n = this.nodes.size;
     const shown = [...this.nodes.values()].filter((e) => e.unseen).length;
     this.note.textContent = n === total ? `${n} entities` : `${n} of ${total} entities` + (layout === "graph" && total > n ? ". Pick a kind in the table, or select an entity, to see others" : this.partial ? ". Zoom in to see all of a region" : "") + (d ? `. ${shown} of them, ringed and pale, are not visible to ${this.app.S.lens.replace("actor:", "")}` : "");
     this.names.replaceChildren(this.pane.kindLegend([...new Set([...this.nodes.values()].map((d) => d.e.kind))].sort()));

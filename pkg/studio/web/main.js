@@ -303,7 +303,9 @@ app.advanced = async () => {
   if (S.meta.follow || S.run !== "base") return;
   const wasLast = S.step === S.latest.step;
   try {
-    S.meta = await get("meta");
+    const meta = await get("meta");
+    if (S.run !== "base") return;
+    S.meta = meta;
   } catch (err) {
     return fail(err);
   }

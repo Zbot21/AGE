@@ -3,9 +3,11 @@ package studio
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"iter"
 	"math"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -359,6 +361,7 @@ type shown struct {
 	actor    string
 	entities []*abi.Entity // by ID
 	kinds    map[string]int
+	stamp    string // of the save, if it was the last step then: the actor may yet be shown another
 }
 
 // views keeps the last few, for whoever goes through one page by page.
@@ -367,12 +370,28 @@ type views struct {
 	list []*shown // the most recently used first
 }
 
+// stamp changes whenever somebody writes to the save.
+func (r *run) stamp() string {
+	var b strings.Builder
+	for _, path := range []string{r.path, r.path + "-wal"} {
+		if at, err := os.Stat(path); err == nil {
+			fmt.Fprint(&b, at.Size(), " ", at.ModTime().UnixNano(), ";")
+		}
+	}
+	return b.String()
+}
+
 func (r *run) view(l lens, step, last uint64) (*shown, error) {
 	r.views.mu.Lock()
 	defer r.views.mu.Unlock()
+	stamp := r.stamp() // before the view is read, so that a write in between shows
 	for i, v := range r.views.list {
 		if v.step == step && v.actor == l.actor {
-			r.views.list = slices.Insert(slices.Delete(r.views.list, i, i+1), 0, v)
+			r.views.list = slices.Delete(r.views.list, i, i+1)
+			if v.stamp != "" && v.stamp != stamp {
+				break
+			}
+			r.views.list = slices.Insert(r.views.list, 0, v)
 			return v, nil
 		}
 	}
@@ -386,8 +405,8 @@ func (r *run) view(l lens, step, last uint64) (*shown, error) {
 		v.kinds[served.Entities[i].Kind]++
 	}
 	slices.SortStableFunc(v.entities, func(a, b *abi.Entity) int { return cmp.Compare(a.ID, b.ID) })
-	if step == last && !r.still { // the actor may yet be shown another
-		return v, nil
+	if step == last {
+		v.stamp = stamp
 	}
 	r.views.list = slices.Insert(r.views.list, 0, v)
 	n := 0
