@@ -33,7 +33,8 @@ type MCPToolReply struct {
 // MCPClient communicates strictly over AGE's public Streamable HTTP MCP server
 // using a seat's bearer token. It never imports pkg/engine internals.
 type MCPClient struct {
-	session *sdk.ClientSession
+	session   *sdk.ClientSession
+	transport *http.Transport
 
 	toolsMu     sync.Mutex
 	cachedTools []*sdk.Tool
@@ -58,12 +59,15 @@ func (b bearerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // ConnectMCP opens a Streamable HTTP MCP client session for one seat.
 func ConnectMCP(ctx context.Context, endpoint, token string) (*MCPClient, error) {
+	// Connections of its own, so that Close can end them all. net/http sometimes dials
+	// one more than it needs, and a server that shuts down waits for a connection that
+	// has not sent anything yet.
+	c := &MCPClient{transport: http.DefaultTransport.(*http.Transport).Clone()}
 	transport := &sdk.StreamableClientTransport{
 		Endpoint:   endpoint,
-		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: token}},
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: token, base: c.transport}},
 		MaxRetries: -1,
 	}
-	c := &MCPClient{}
 	opts := &sdk.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) {
 			c.toolsMu.Lock()
@@ -74,17 +78,19 @@ func ConnectMCP(ctx context.Context, endpoint, token string) (*MCPClient, error)
 	client := sdk.NewClient(&sdk.Implementation{Name: "age-runner", Version: "0.3.6"}, opts)
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
+		c.transport.CloseIdleConnections()
 		return nil, fmt.Errorf("mcp connect %s: %w", endpoint, err)
 	}
 	c.session = session
 	return c, nil
 }
 
-// Close closes the underlying MCP client session.
+// Close closes the underlying MCP client session and its connections.
 func (c *MCPClient) Close() error {
 	if c == nil || c.session == nil {
 		return nil
 	}
+	defer c.transport.CloseIdleConnections()
 	return c.session.Close()
 }
 

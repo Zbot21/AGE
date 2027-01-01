@@ -92,9 +92,9 @@ type Orchestrator struct {
 	seatWG      sync.WaitGroup
 
 	// Coordinated failure barrier state (protected by barrierMu).
-	// Keyed by actorID -> seatFailure{promptStep, reason} so TimeDelta==0 DM
-	// edits (which increment Step without advancing players' PromptStep) never
-	// accidentally erase a failed player's barrier state.
+	// A failure stands for as long as the seat faces the same prompt and has not
+	// acted since, so TimeDelta==0 DM edits (which increment Step without advancing
+	// players' PromptStep) never accidentally erase a failed player's barrier state.
 	barrierMu    sync.Mutex
 	failedSeats  map[string]seatFailure
 	barrierCheck chan struct{}
@@ -108,9 +108,19 @@ type Orchestrator struct {
 	runCancel    context.CancelFunc
 }
 
+// maxForced is how many forced steps in a row may leave every failed seat as it was.
+// Another actor's edits can take a few; more means that the cartridge never settles them.
+const maxForced = 10
+
 type seatFailure struct {
 	promptStep uint64
+	lastAction uint64 // the seat's LastActionStep when it was asked
 	reason     string
+	forced     int // steps forced since that did not settle it
+}
+
+func (f seatFailure) stands(st host.SeatTurnStatus) bool {
+	return f.promptStep == st.PromptStep && f.lastAction == st.LastActionStep
 }
 
 type resolvedSeat struct {
@@ -585,9 +595,10 @@ func (o *Orchestrator) requestPause(reason string, stuckActors []string, err err
 	}
 }
 
-func (o *Orchestrator) markSeatFailed(actorID string, promptStep uint64, reason string) {
+// markSeatFailed records that the seat failed the turn it was asked for at st.
+func (o *Orchestrator) markSeatFailed(actorID string, st host.SeatTurnStatus, reason string) {
 	o.barrierMu.Lock()
-	o.failedSeats[actorID] = seatFailure{promptStep: promptStep, reason: reason}
+	o.failedSeats[actorID] = seatFailure{promptStep: st.PromptStep, lastAction: st.LastActionStep, reason: reason}
 	o.barrierMu.Unlock()
 	select {
 	case o.barrierCheck <- struct{}{}:
@@ -595,11 +606,11 @@ func (o *Orchestrator) markSeatFailed(actorID string, promptStep uint64, reason 
 	}
 }
 
-func (o *Orchestrator) isSeatFailed(actorID string, promptStep uint64) bool {
+func (o *Orchestrator) isSeatFailed(actorID string, st host.SeatTurnStatus) bool {
 	o.barrierMu.Lock()
 	defer o.barrierMu.Unlock()
 	f, ok := o.failedSeats[actorID]
-	return ok && f.promptStep == promptStep
+	return ok && f.stands(st)
 }
 
 func (o *Orchestrator) runCoordinator(ctx context.Context) {
@@ -657,7 +668,7 @@ func (o *Orchestrator) evaluateFailureBarrier(ctx context.Context) {
 		blocking = append(blocking, id)
 		// Coordinated failure barrier: NEVER force while any remaining missing seat is still thinking.
 		f, ok := failedCopy[id]
-		if !ok || f.promptStep != st.PromptStep {
+		if !ok || !f.stands(st) {
 			return
 		}
 		reasons[id] = f.reason
@@ -692,30 +703,49 @@ func (o *Orchestrator) evaluateFailureBarrier(ctx context.Context) {
 		o.requestPause("force_advance_step error", blocking, err)
 		return
 	}
+	stuck := "force_advance_step made zero progress"
 	if advanced {
 		o.logf("force_advance_step advanced step %d -> %d (failed seats: %s)", before, after, strings.Join(blocking, ", "))
-		o.barrierMu.Lock()
-		for _, id := range blocking {
-			if cur, ok := o.failedSeats[id]; ok && cur.promptStep == failedCopy[id].promptStep {
-				delete(o.failedSeats, id)
-			}
+		// The step may have been another actor's, such as a dm edit that came in just
+		// before. The failures of the seats then still stand, and the next round forces
+		// again instead of asking a model that has already failed.
+		if !o.countForced(blocking) {
+			return
 		}
-		o.barrierMu.Unlock()
-		return
+		curStep, stuck = after, fmt.Sprintf("%d forced steps left the failed seats as they were", maxForced)
 	}
 
-	// Stuck-Step Guard: force_advance_step made zero progress (e.g. scarred_world successor with no DefaultAction).
+	// Stuck-Step Guard: forcing does not help (e.g. scarred_world successor with no DefaultAction).
 	var parts []string
 	for _, id := range blocking {
 		parts = append(parts, fmt.Sprintf("%s (%s)", id, reasons[id]))
 	}
-	o.logf("stuck at step %d: force_advance_step made zero progress; blocking actors: %s", curStep, strings.Join(parts, ", "))
+	o.logf("stuck at step %d: %s; blocking actors: %s", curStep, stuck, strings.Join(parts, ", "))
 	_ = o.host.Flush()
 	if o.cfg.OnFailure.IfStuck == "abort" {
 		o.requestPause("stuck", blocking, &StuckError{Step: curStep, Actors: blocking, Reasons: reasons})
 		return
 	}
 	o.requestPause(fmt.Sprintf("stuck at step %d (blocking actors: %s)", curStep, strings.Join(parts, ", ")), blocking, nil)
+}
+
+// countForced counts a forced step for each of the seats whose failure still stands
+// after it, and reports whether that was the last one allowed for all of the seats.
+func (o *Orchestrator) countForced(seats []string) bool {
+	o.barrierMu.Lock()
+	defer o.barrierMu.Unlock()
+	spent := true
+	for _, id := range seats {
+		f := o.failedSeats[id]
+		if st, err := o.host.SeatStatus(id); err != nil || !f.stands(st) {
+			spent = false
+			continue
+		}
+		f.forced++
+		o.failedSeats[id] = f
+		spent = spent && f.forced >= maxForced
+	}
+	return spent
 }
 
 func (o *Orchestrator) acquireSemaphore(ctx context.Context, backendName string) (func(), error) {
@@ -757,7 +787,7 @@ func (o *Orchestrator) runExternalTimeoutLoop(ctx context.Context, rs resolvedSe
 			stopTimer()
 			return
 		}
-		if o.isSeatFailed(rs.actorID, st.PromptStep) {
+		if o.isSeatFailed(rs.actorID, st) {
 			stopTimer()
 			return
 		}
@@ -788,7 +818,7 @@ func (o *Orchestrator) runExternalTimeoutLoop(ctx context.Context, rs resolvedSe
 			st, err := o.host.SeatStatus(rs.actorID)
 			if err == nil && !st.Ended && st.Status == host.SeatMissing && st.PromptStep == armedPrompt {
 				o.logf("external seat %s hit turn_timeout (%s) at step %d", rs.actorID, timeout, st.Step)
-				o.markSeatFailed(rs.actorID, st.PromptStep, "timeout")
+				o.markSeatFailed(rs.actorID, st, "timeout")
 			}
 		}
 	}
@@ -856,7 +886,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 		o.logf("seat %s: MCP connect failed (attempt %d): %v", rs.actorID, attempt+1, err)
 		if attempt >= maxRetries {
 			if st, serr := o.host.SeatStatus(rs.actorID); serr == nil {
-				o.markSeatFailed(rs.actorID, st.PromptStep, "mcp_connect")
+				o.markSeatFailed(rs.actorID, st, "mcp_connect")
 			}
 			return
 		}
@@ -945,7 +975,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 			// idle, pending, or committed: NEVER invoke the model!
 			continue
 		}
-		if o.isSeatFailed(rs.actorID, st.PromptStep) {
+		if o.isSeatFailed(rs.actorID, st) {
 			continue
 		}
 
@@ -978,7 +1008,7 @@ func (o *Orchestrator) runSeatLoop(ctx context.Context, rs resolvedSeat, token s
 		}
 
 		// Execute one turn with retry policy.
-		resolvedStep := o.executeSeatTurn(ctx, rs, token, mcpClient, rules, st.Step, st.PromptStep, newEvents, &lastChronicleSeq)
+		resolvedStep := o.executeSeatTurn(ctx, rs, token, mcpClient, rules, st.Step, st, newEvents, &lastChronicleSeq)
 		if resolvedStep > 0 {
 			lastOwnStep = resolvedStep
 		}
@@ -1001,7 +1031,7 @@ func (o *Orchestrator) executeSeatTurn(
 	mcpClient *MCPClient,
 	rules string,
 	basisStep uint64,
-	promptStep uint64,
+	asked host.SeatTurnStatus,
 	newEvents []store.ActorEvent,
 	lastChronicleSeq *uint64,
 ) (ownResolvedStep uint64) {
@@ -1033,7 +1063,7 @@ func (o *Orchestrator) executeSeatTurn(
 			transportRetries++
 			if transportRetries > maxRetries {
 				o.logf("seat %s at step %d: ReadState failed after retries: %v", rs.actorID, basisStep, err)
-				o.markSeatFailed(rs.actorID, promptStep, "mcp_read_state")
+				o.markSeatFailed(rs.actorID, asked, "mcp_read_state")
 				return 0
 			}
 			if !retryWait(ctx, transportRetries, 0, retryCap(rs.seatCfg.TurnTimeout.Duration())) {
@@ -1155,11 +1185,11 @@ func (o *Orchestrator) executeSeatTurn(
 		case OutcomeRefusal:
 			// First-class refusal: NEVER retry; go straight to failure barrier / on_failure.then.
 			o.logf("seat %s at step %d refused (%s); skipping retries", rs.actorID, basisStep, res.ErrorDetail)
-			o.markSeatFailed(rs.actorID, promptStep, "refusal")
+			o.markSeatFailed(rs.actorID, asked, "refusal")
 			return 0
 		case OutcomeTimeout:
 			o.logf("seat %s at step %d hit turn_timeout", rs.actorID, basisStep)
-			o.markSeatFailed(rs.actorID, promptStep, "timeout")
+			o.markSeatFailed(rs.actorID, asked, "timeout")
 			return 0
 		case OutcomeTransport:
 			// Reuse the exact same request_id for idempotent transport retries,
@@ -1168,7 +1198,7 @@ func (o *Orchestrator) executeSeatTurn(
 			cap := retryCap(rs.seatCfg.TurnTimeout.Duration())
 			if res.RetryAfter > cap {
 				o.logf("seat %s at step %d: provider requested Retry-After %s exceeding cap %s (%s); failing turn", rs.actorID, basisStep, res.RetryAfter, cap, res.ErrorKind)
-				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "rate_limited"))
+				o.markSeatFailed(rs.actorID, asked, nonEmpty(res.ErrorKind, "rate_limited"))
 				return 0
 			}
 			transportRetries++
@@ -1179,7 +1209,7 @@ func (o *Orchestrator) executeSeatTurn(
 			}
 			if transportRetries > maxRetries {
 				o.logf("seat %s at step %d exhausted transport retries (%s)", rs.actorID, basisStep, problem)
-				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "transport"))
+				o.markSeatFailed(rs.actorID, asked, nonEmpty(res.ErrorKind, "transport"))
 				return 0
 			}
 			waitFor := res.RetryAfter
@@ -1197,15 +1227,15 @@ func (o *Orchestrator) executeSeatTurn(
 			attempt++
 			if attempt > maxRetries {
 				o.logf("seat %s at step %d exhausted validation retries (%s)", rs.actorID, basisStep, res.ErrorDetail)
-				o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "validation"))
+				o.markSeatFailed(rs.actorID, asked, nonEmpty(res.ErrorKind, "validation"))
 				return 0
 			}
 		case OutcomeFailed:
 			o.logf("seat %s at step %d failed (%s: %s); a retry would fail the same way", rs.actorID, basisStep, nonEmpty(res.ErrorKind, "error"), logDetail(res.ErrorDetail))
-			o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "error"))
+			o.markSeatFailed(rs.actorID, asked, nonEmpty(res.ErrorKind, "error"))
 			return 0
 		default:
-			o.markSeatFailed(rs.actorID, promptStep, nonEmpty(res.ErrorKind, "error"))
+			o.markSeatFailed(rs.actorID, asked, nonEmpty(res.ErrorKind, "error"))
 			return 0
 		}
 	}
