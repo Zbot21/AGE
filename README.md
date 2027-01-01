@@ -74,6 +74,48 @@ play mafia like this:
 The options of mafia are listed at the top of `cartridges/mafia/setup.star`, and its
 rules in `cartridges/mafia/rules.md`.
 
+## Claude in the seats
+
+`age run world.yaml` plays a run described in a file, and starts the models itself.
+`--validate` checks the file without spending a token. Claude can sit in a seat through
+the Messages API (`anthropic`) or as Claude Code (`harness:claude`):
+
+```yaml
+version: 1
+cartridge: ./cartridges/monbattle
+save: ./match.sqlite
+seed: 42
+stop: { max_cost_usd: 1.00 }
+pricing:   # USD per million tokens; without a price the cost is unknown, not 0
+  claude-opus-5-5: { input: 4.00, cached_input: 0.20, cache_write: 5.00, output: 20.00 }
+  "harness:claude/claude-haiku-5-5": { input: 0.10, cached_input: 0.01, cache_write: 0.20, output: 0.50 }
+backends:
+  api:  { kind: anthropic, max_concurrent: 4 }        # reads ANTHROPIC_API_KEY
+  code: { kind: "harness:claude", max_concurrent: 2 } # uses the signed-in `claude`
+seats:
+  p1: { role: player, backend: api, model: claude-opus-5-5, params: { effort: low } }
+  p2: { role: player, backend: code, model: claude-haiku-5-5, params: { effort: low } }
+```
+
+- `anthropic`: `effort` and `betas` in `params` go where the API wants them, and
+  `anthropic_version` replaces the default `2026-10-21`, which accepts no `temperature`,
+  `top_p` or `top_k`. All other params are sent as they are, except the ones the runner
+  sets itself: `model`, `messages`, `system`, `tools`, `tool_choice` and `stream`.
+- `harness:claude`: one `claude -p` per turn, which remembers nothing but the seat's
+  notebook. It has only the game's tools and loads no settings files, so that no hook or
+  second model plays along. `allow_host_tools: true` gives back those built-in tools
+  that need no permission, such as reading files. `effort` is the only param it uses. An
+  `args_template` replaces every argument, and has to include
+  `--output-format stream-json --verbose` for usage and notes to be recorded, and
+  `--include-partial-messages` for the usage of a turn that is cut short. It stays
+  signed in through `CLAUDE_CONFIG_DIR` or `HOME`; name an API key in `pass_env`.
+- Claude Code tells its model the email address of the account it is signed in to. A
+  model could repeat it in a message or a rationale, which the save file keeps. Sign in
+  with another account if that matters.
+- Claude Code writes its prompt cache for an hour, at a higher price than the API
+  runner's five minutes. A price under the full `harness:claude/<model>` comes before the
+  model's own.
+
 ## Playing over the network
 
 ```sh

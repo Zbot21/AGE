@@ -21,6 +21,7 @@ const (
 	OutcomeRefusal    TurnOutcomeKind = "refusal"    // model safety refusal: record and skip retries
 	OutcomeValidation TurnOutcomeKind = "validation" // prose-only, malformed output, or rejected action: retryable
 	OutcomeTransport  TurnOutcomeKind = "transport"  // network/HTTP/subprocess failure: retryable
+	OutcomeFailed     TurnOutcomeKind = "failed"     // the provider will refuse every retry too (bad key, unknown model, bad request)
 	OutcomeTimeout    TurnOutcomeKind = "timeout"    // turn_timeout exceeded
 	OutcomeEnded      TurnOutcomeKind = "ended"      // run ended while acting
 	OutcomeCanceled   TurnOutcomeKind = "canceled"   // seat retired or run stopping
@@ -141,9 +142,6 @@ func NewRunner(name string, cfg BackendConfig, opts FactoryOptions) (Runner, err
 	factory, ok := registry[cfg.Kind]
 	registryMu.RUnlock()
 	if !ok {
-		if cfg.Kind == "anthropic" || cfg.Kind == "harness:claude" {
-			return nil, fmt.Errorf("backend %q (%s): not implemented yet (Milestone 5.5c)", name, cfg.Kind)
-		}
 		return nil, fmt.Errorf("backend %q: unknown backend kind %q", name, cfg.Kind)
 	}
 	return factory(name, cfg, opts)

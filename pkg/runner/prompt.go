@@ -169,13 +169,32 @@ func PrepareActionTools(mcpTools []*sdk.Tool, requireRationale bool, notebookMax
 // cartridge rules.md + seat identity/role + audience-rationale instruction + notebook guidance.
 // When jsonFallback is true, tool schemas and the strict JSON output contract are appended.
 func BuildSystemPrompt(tc *TurnContext, jsonFallback bool, tools []*sdk.Tool) string {
+	return buildSystemPrompt(tc, jsonFallback, tools, notebookFieldInstruction(tc))
+}
+
+// BuildSystemPromptParts returns the system prompt in two parts, for providers
+// that cache by prefix: the rules, the same for every seat, and what is the seat's own.
+func BuildSystemPromptParts(tc *TurnContext) (rules, seat string) {
+	seatOnly := *tc
+	seatOnly.Rules = ""
+	if r := strings.TrimSpace(tc.Rules); r != "" {
+		rules = "## Game Rules\n\n" + r + "\n"
+	}
+	return rules, BuildSystemPrompt(&seatOnly, false, nil)
+}
+
+func notebookFieldInstruction(tc *TurnContext) string {
+	return fmt.Sprintf("Notebook memory: you may update your durable working notes (up to %d bytes) via the optional notebook_update field when submitting your move.", tc.NotebookMaxBytes)
+}
+
+func buildSystemPrompt(tc *TurnContext, jsonFallback bool, tools []*sdk.Tool, notebookInstruction string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are actor %q playing role %q in a turn-based AGE simulation.\n", tc.ActorID, tc.Role)
 	fmt.Fprintf(&b, "Rationale rule: fill the rationale field with %s. (Other players never see your rationale.)\n", AudienceRationaleInstruction)
 	if tc.RequireRationale {
 		b.WriteString("A non-empty rationale is REQUIRED on every action.\n")
 	}
-	fmt.Fprintf(&b, "Notebook memory: you may update your durable working notes (up to %d bytes) via the optional notebook_update field when submitting your move. Each turn is fresh; rely on your notebook and the current state.\n", tc.NotebookMaxBytes)
+	b.WriteString(notebookInstruction + " Each turn is fresh; rely on your notebook and the current state.\n")
 	b.WriteString("Choose exactly one legal action from your current affordances.\n")
 
 	if strings.TrimSpace(tc.Rules) != "" {
@@ -245,10 +264,15 @@ func BuildTurnPrompt(tc *TurnContext) string {
 // for stateless per-turn CLI harness invocations.
 func BuildHarnessPrompt(tc *TurnContext) string {
 	var b strings.Builder
-	b.WriteString(BuildSystemPrompt(tc, false, nil))
+	// The MCP tools take no notebook_update argument, so a harness seat hands its
+	// notes over in its closing message.
+	b.WriteString(buildSystemPrompt(tc, false, nil, fmt.Sprintf(
+		"Notebook memory: to update your durable working notes (up to %d bytes), wait until your move is accepted, then end with a final message that is only the JSON object {\"notebook_update\": \"<your notes>\"}. It replaces your previous notebook.", tc.NotebookMaxBytes)))
 	b.WriteString("\n## MCP Action Details For This Turn\n")
 	fmt.Fprintf(&b, "- Submit exactly ONE action tool call to the AGE MCP server.\n")
 	fmt.Fprintf(&b, "- Use request_id: %q\n", tc.RequestID)
+	// The host answers a repeated request_id with its first outcome, a rejection included.
+	fmt.Fprintf(&b, "- If an action is rejected, correct it and send it with a new request_id: %q, then %q, and so on\n", tc.RequestID+"-r2", tc.RequestID+"-r3")
 	fmt.Fprintf(&b, "- Use basis_step: %d\n", tc.BasisStep)
 	fmt.Fprintf(&b, "- Provide rationale: %s\n", AudienceRationaleInstruction)
 	b.WriteString("- Do NOT call wait_for_turn or submit a second action after your move is accepted.\n\n")
